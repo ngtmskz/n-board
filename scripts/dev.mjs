@@ -2,8 +2,8 @@
 import { spawn } from 'node:child_process';
 
 const children = [
-  spawn('npm', ['run', 'emulators'], { stdio: 'inherit' }),
-  spawn('npm', ['run', 'dev:web'], { stdio: 'inherit' }),
+  spawn('pnpm', ['run', 'emulators'], { stdio: 'inherit' }),
+  spawn('pnpm', ['run', 'dev:web'], { stdio: 'inherit' }),
 ];
 
 let stopping = false;

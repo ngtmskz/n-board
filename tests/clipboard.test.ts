@@ -157,7 +157,7 @@ describe('貼る位置とつながり', () => {
 describe('矢印', () => {
   const withArrows: Record<string, BoardObject> = {
     ...objects,
-    ab: { ...base('ab', 0, 0, 8), type: 'connector', fromId: 'a', toId: 'b', label: 'はい', bothEnds: true },
+    ab: { ...base('ab', 0, 0, 8), type: 'connector', fromId: 'a', toId: 'b', label: 'はい', bothEnds: true, lineStyle: 'elbow', fromSide: 'bottom', toSide: null },
     at: { ...base('at', 0, 0, 9), type: 'connector', fromId: 'a', toId: 't', label: '' },
   };
 
@@ -174,8 +174,16 @@ describe('矢印', () => {
     const ids = new Map(items.map((i, n) => [i.key, plans[n]?.id]));
     const arrow = plans.find((p) => p.data.type === 'connector')!;
     const sticky = (text: string) => plans.find((p) => p.data.type === 'sticky' && p.data.text === text)!.id;
-    expect(arrow.data).toMatchObject({ type: 'connector', fromId: sticky('マンダラート'), toId: sticky('SCAMPER'), label: 'はい', bothEnds: true, x: 0, y: 0 });
+    expect(arrow.data).toMatchObject({ type: 'connector', fromId: sticky('マンダラート'), toId: sticky('SCAMPER'), label: 'はい', bothEnds: true, lineStyle: 'elbow', fromSide: 'bottom', x: 0, y: 0 });
+    // 自動の側は項目を書かない
+    expect(arrow.data).not.toHaveProperty('toSide');
     expect(ids.size).toBe(3);
+  });
+
+  it('直線の矢印は、線の形の項目を書かずに貼る', () => {
+    const straight = { ...withArrows, ab: { ...withArrows.ab, lineStyle: undefined } as BoardObject };
+    const plans = planPaste(decodeClip(encodeClip(collectForCopy(['a', 'b'], straight)))!, { x: 0, y: 0 }, straight, newId, 100);
+    expect(plans.find((p) => p.data.type === 'connector')!.data).not.toHaveProperty('lineStyle');
   });
 
   it('端のないデータや、同じものどうしをつなぐデータは貼らない', () => {
@@ -202,5 +210,82 @@ describe('複製（Option＋ドラッグ・⌘D）', () => {
     expect(a.id).not.toBe('a');
     const moved = planDuplicate(items, 24, 24, objects, newId, 100);
     expect(moved.find((p) => p.sourceKey === 'a')!.data).toMatchObject({ x: 64, y: 64 });
+  });
+});
+
+describe('入れ子のセクション', () => {
+  // 「販売プロセス」＞「処方」＞「解約フォーム入力」。z はわざと外側ほど大きくしてある
+  const flow: Record<string, BoardObject> = Object.fromEntries(
+    (
+      [
+        { ...base('sales', 0, 0, 30), type: 'section', w: 2000, h: 1000, title: '販売プロセス', color: 'gray', parentId: null },
+        { ...base('rx', 100, 100, 20), type: 'section', w: 1000, h: 600, title: '処方', color: 'blue', parentId: 'sales' },
+        { ...base('form', 200, 200, 10), type: 'section', w: 400, h: 300, title: '解約フォーム入力', color: 'green', parentId: 'rx' },
+        { ...base('note', 300, 300, 40), type: 'sticky', w: 100, h: 100, text: '入力', color: 'yellow', parentId: 'form' },
+        { ...base('loose', 1500, 500, 41), type: 'sticky', w: 100, h: 100, text: '外', color: 'yellow', parentId: 'sales' },
+        { ...base('other', 5000, 0, 1), type: 'section', w: 3000, h: 3000, title: '別', color: 'gray', parentId: null },
+      ] as BoardObject[]
+    ).map((o) => [o.id, o]),
+  );
+
+  it('セクションを選ぶと、子孫のセクションとその中身もすべて入り、親子のつながりを持つ', () => {
+    const items = collectForCopy(['rx'], flow);
+    expect(items.map((i) => i.key).sort()).toEqual(['form', 'note', 'rx']);
+    const parent = Object.fromEntries(items.map((i) => [i.key, 'parentKey' in i ? i.parentKey : undefined]));
+    // 選んだ一番外側は、一緒にコピーしない親とのつながりを持たない
+    expect(parent).toEqual({ rx: null, form: 'rx', note: 'form' });
+    expect(decodeClip(encodeClip(items))).toEqual(items);
+  });
+
+  it('貼ると、新しい ID で親子のつながりを保つ。一番外側は置いた位置の大きいセクションに入る', () => {
+    const items = decodeClip(encodeClip(collectForCopy(['rx'], flow)))!;
+    const plans = planPaste(items, { x: 6500, y: 1500 }, flow, newId, 100);
+    const id = (key: string) => plans.find((p) => p.sourceKey === key)!.id;
+    const parent = (key: string) => (plans.find((p) => p.sourceKey === key)!.data as { parentId: string | null }).parentId;
+    expect(parent('rx')).toBe('other');
+    expect(parent('form')).toBe(id('rx'));
+    expect(parent('note')).toBe(id('form'));
+    // 何もないところに貼ればボードに直接
+    expect(planPaste(items, { x: -9000, y: -9000 }, flow, newId, 100).find((p) => p.sourceKey === 'rx')!.data).toMatchObject({ parentId: null });
+  });
+
+  it('複製すると、元の親の中にそのまま入る', () => {
+    const plans = planDuplicate(collectForCopy(['form'], flow), 0, 0, flow, newId, 100);
+    expect(plans.find((p) => p.sourceKey === 'form')!.data).toMatchObject({ parentId: 'rx' });
+  });
+
+  it('前の形（parentKey のないセクション）も貼れる。親子が循環するおかしなデータは位置で決め直す', () => {
+    const old = decodeClip(crafted2([{ key: 's', type: 'section', x: 0, y: 0, z: 1, w: 400, h: 400, title: 'old', color: 'gray' }]))!;
+    expect(old[0]).toMatchObject({ type: 'section', parentKey: null });
+    const looped = decodeClip(
+      crafted2([
+        { key: 'p', type: 'section', x: 0, y: 0, z: 1, w: 1000, h: 1000, title: 'p', color: 'gray', parentKey: 'c' },
+        { key: 'c', type: 'section', x: 100, y: 100, z: 2, w: 400, h: 400, title: 'c', color: 'gray', parentKey: 'p' },
+        { key: 'self', type: 'section', x: 2000, y: 0, z: 3, w: 400, h: 400, title: 'self', color: 'gray', parentKey: 'self' },
+      ]),
+    )!;
+    const plans = planPaste(looped, { x: -9000, y: -9000 }, {}, newId, 1);
+    const id = (key: string) => plans.find((p) => p.sourceKey === key)!.id;
+    const parent = (key: string) => (plans.find((p) => p.sourceKey === key)!.data as { parentId: string | null }).parentId;
+    expect(parent('p')).toBeNull();
+    expect(parent('c')).toBe(id('p'));
+    expect(parent('self')).toBeNull();
+  });
+});
+
+function crafted2(items: unknown[]) {
+  return `<div data-nboard-objects="${btoa(JSON.stringify({ v: 1, items }))}">`;
+}
+
+describe('図形のコピー＆ペースト', () => {
+  it('形・色・文字・大きさを引き継いで貼れる', () => {
+    const withShape: Record<string, BoardObject> = {
+      ...objects,
+      sh: { ...base('sh', 50, 300, 9), type: 'shape', w: 180, h: 120, shape: 'diamond', text: '承認？', color: 'blue', parentId: 'sec' } as BoardObject,
+    };
+    const items = decodeClip(encodeClip(collectForCopy(['sh'], withShape)))!;
+    const plans = planPaste(items, { x: 1000, y: 1000 }, {}, newId, 100);
+    expect(plans).toHaveLength(1);
+    expect(plans[0].data).toMatchObject({ type: 'shape', w: 180, h: 120, shape: 'diamond', text: '承認？', color: 'blue' });
   });
 });

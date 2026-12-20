@@ -1,5 +1,5 @@
 // セキュリティルールのテストを実行する。
-// エミュレーターが起動中（npm run dev 中など）ならそれを使い、なければ一時的に起動する。
+// エミュレーターが起動中（pnpm dev 中など）ならそれを使い、なければ一時的に起動する。
 // テストは別のプロジェクトIDを使うので、開発中のデータには影響しない。
 import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
@@ -17,9 +17,9 @@ function isListening() {
 }
 
 const child = (await isListening())
-  ? spawn('npx', ['vitest', 'run'], {
+  ? spawn('pnpm', ['exec', 'vitest', 'run'], {
       stdio: 'inherit',
       env: { ...process.env, FIRESTORE_EMULATOR_HOST: `${HOST}:${PORT}` },
     })
-  : runFirebase(['emulators:exec', '--only', 'firestore', 'npx vitest run']);
+  : runFirebase(['emulators:exec', '--only', 'firestore', 'pnpm exec vitest run']);
 child.on('exit', (code) => process.exit(code ?? 1));

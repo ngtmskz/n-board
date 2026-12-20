@@ -1,18 +1,33 @@
-// ボードの付箋・テキストを CSV に書き出す。
+// ボードの付箋・テキスト・図形を CSV に書き出す。
 // 先頭に「#」で始まる説明の行を付け、AI に渡してもスプレッドシートで開いても読めるようにする。
 // 列を増やすときは COLUMNS に足すだけでよい。見出しや説明は書き出した人の表示の言語で出す。
 import { STAMPS } from '../constants';
 import { t, type MessageKey } from '../i18n';
 import { downloadUrl, exportFileName } from './download';
-import type { BoardComment, BoardObject, ConnectorObject, SectionObject, StampKind, StampObject, StickyObject, TextObject } from '../types';
+import type { BoardComment, BoardObject, ConnectorObject, SectionObject, ShapeObject, StampKind, StampObject, StickyObject, TextObject } from '../types';
 
-type Item = StickyObject | TextObject;
+type Item = StickyObject | TextObject | ShapeObject;
+
+/** 表に入れるもの（付箋・テキスト・図形） */
+function isItem(o: BoardObject): o is Item {
+  return o.type === 'sticky' || o.type === 'text' || o.type === 'shape';
+}
+
+/** 「種類」の列。図形は形も書く（例：図形（ひし形））。フロー図の判断・処理を読み取れるように */
+function kindName(item: Item) {
+  if (item.type === 'sticky') return t('csv.kindSticky');
+  if (item.type === 'text') return t('csv.kindText');
+  return t('csv.kindShape', { shape: t(`shapeKind.${item.shape}`) });
+}
 
 /** CSV の1行分の材料 */
 interface Row {
   number: number;
   item: Item;
+  /** 入っているセクション（入れ子なら一番内側） */
   section: SectionObject | null;
+  /** 一番外側から section までのセクション */
+  sectionPath: SectionObject[];
   stamps: Record<StampKind, number>;
   /** この付箋へのコメント（古い順） */
   comments: BoardComment[];
@@ -26,7 +41,7 @@ function colorName(color: string) {
   return key in COLOR_KEYS ? t(key) : color;
 }
 const COLOR_KEYS = Object.fromEntries(
-  ['yellow', 'orange', 'pink', 'purple', 'blue', 'green', 'gray', 'black', 'red'].map((c) => [`color.${c}`, true]),
+  ['yellow', 'orange', 'pink', 'purple', 'blue', 'green', 'gray', 'black', 'red', 'white'].map((c) => [`color.${c}`, true]),
 );
 
 /** スタンプの列の見出し（顔のスタンプは写真なので文字で出す） */
@@ -39,6 +54,13 @@ function formatDate(date: Date) {
   return `${date.getFullYear()}/${p(date.getMonth() + 1)}/${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`;
 }
 
+/** セクションの列：入れ子のセクションは「外側 > 内側」でつなぐ（名前のない途中のセクションは「（無題）」） */
+function sectionLabel(row: Row) {
+  if (row.sectionPath.length <= 1) return row.section?.title ?? '';
+  return row.sectionPath.map((s) => s.title.trim() || t('section.untitled')).join(SECTION_SEPARATOR);
+}
+export const SECTION_SEPARATOR = ' > ';
+
 function totalStamps(row: Row) {
   return Object.values(row.stamps).reduce((a, b) => a + b, 0);
 }
@@ -46,8 +68,8 @@ function totalStamps(row: Row) {
 /** 列の定義。左から順に並ぶ。見出しは書き出すときの言語で出す。 */
 const COLUMNS: { header: () => string; value: (row: Row) => string | number }[] = [
   { header: () => t('csv.colNumber'), value: (r) => r.number },
-  { header: () => t('csv.colSection'), value: (r) => r.section?.title ?? '' },
-  { header: () => t('csv.colKind'), value: (r) => (r.item.type === 'sticky' ? t('csv.kindSticky') : t('csv.kindText')) },
+  { header: () => t('csv.colSection'), value: sectionLabel },
+  { header: () => t('csv.colKind'), value: (r) => kindName(r.item) },
   { header: () => t('csv.colText'), value: (r) => r.item.text },
   { header: () => t('csv.colColor'), value: (r) => colorName(r.item.color) },
   { header: () => t('csv.colAuthor'), value: (r) => r.item.createdBy.name },
@@ -93,28 +115,45 @@ export function inReadingOrder<T extends { x: number; y: number }>(items: T[]): 
   return rows.flatMap((row) => row.sort((a, b) => a.x - b.x));
 }
 
-/** セクションをひとまとまりとして、ボードの左上から読む順に付箋・テキストを並べる */
+type Block = { x: number; y: number } & ({ section: SectionObject } | { item: Item });
+
+/**
+ * セクションをひとまとまりとして、ボードの左上から読む順に付箋・テキスト・図形を並べる。
+ * 入れ子のセクションは、親のセクションの中で付箋と同じように1つのまとまりとして並べる。
+ */
 export function orderRows(objects: BoardObject[], comments: BoardComment[] = []): Row[] {
   const live = objects.filter((o) => !o.deleted);
   const sections = new Map(live.filter((o): o is SectionObject => o.type === 'section').map((s) => [s.id, s]));
-  const items = live.filter((o): o is Item => o.type === 'sticky' || o.type === 'text');
+  const items = live.filter(isItem);
   const stamps = live.filter((o): o is StampObject => o.type === 'stamp');
 
-  const members = new Map<string, Item[]>();
-  const blocks: ({ x: number; y: number } & ({ section: SectionObject } | { item: Item }))[] = [];
-  for (const item of items) {
-    const section = item.parentId ? sections.get(item.parentId) : undefined;
-    if (section) {
-      if (!members.has(section.id)) members.set(section.id, []);
-      members.get(section.id)!.push(item);
-    } else {
-      blocks.push({ x: item.x, y: item.y, item });
+  // 入っているセクションごとに分ける（null はボードに直接）
+  const blocks = new Map<string | null, Block[]>();
+  const add = (parentId: string | null, block: Block) => {
+    const key = parentId && sections.has(parentId) ? parentId : null;
+    blocks.set(key, [...(blocks.get(key) ?? []), block]);
+  };
+  for (const item of items) add(item.parentId, { x: item.x, y: item.y, item });
+  for (const section of sections.values()) add(section.parentId === section.id ? null : section.parentId, { x: section.x, y: section.y, section });
+
+  const ordered: { item: Item; path: SectionObject[] }[] = [];
+  const seen = new Set<string>();
+  const walk = (key: string | null, path: SectionObject[]) => {
+    for (const block of inReadingOrder(blocks.get(key) ?? [])) {
+      if ('item' in block) ordered.push({ item: block.item, path });
+      else if (!seen.has(block.section.id)) {
+        seen.add(block.section.id);
+        walk(block.section.id, [...path, block.section]);
+      }
     }
+  };
+  walk(null, []);
+  // 親子が循環していて上からたどれないセクション（ほかの人と同時に動かしたときなど）の中身も、最後に出す
+  for (const section of inReadingOrder([...sections.values()])) {
+    if (seen.has(section.id)) continue;
+    seen.add(section.id);
+    walk(section.id, [section]);
   }
-  for (const section of sections.values()) {
-    if (members.has(section.id)) blocks.push({ x: section.x, y: section.y, section });
-  }
-  const ordered = inReadingOrder(blocks);
 
   const stampCounts = (id: string) => {
     const counts = Object.fromEntries(STAMPS.map((s) => [s.kind, 0])) as Record<StampKind, number>;
@@ -127,20 +166,15 @@ export function orderRows(objects: BoardObject[], comments: BoardComment[] = [])
       .filter((c) => !c.deleted && c.targetId === id)
       .sort((a, b) => (a.createdAt?.toDate().getTime() ?? 0) - (b.createdAt?.toDate().getTime() ?? 0));
 
-  const rows: Row[] = [];
-  for (const block of ordered) {
-    const group = 'section' in block ? inReadingOrder(members.get(block.section.id)!) : [block.item];
-    for (const item of group) {
-      rows.push({
-        number: rows.length + 1,
-        item,
-        section: 'section' in block ? block.section : null,
-        stamps: stampCounts(item.id),
-        comments: commentsOf(item.id),
-        next: [],
-      });
-    }
-  }
+  const rows: Row[] = ordered.map(({ item, path }, i) => ({
+    number: i + 1,
+    item,
+    section: path.at(-1) ?? null,
+    sectionPath: path,
+    stamps: stampCounts(item.id),
+    comments: commentsOf(item.id),
+    next: [],
+  }));
   // 矢印のつなぎ先（両端とも表にあるものだけ）。つなぎ先の番号の順に並べる。
   const numberOf = new Map(rows.map((r) => [r.item.id, r.number]));
   const byId = new Map(rows.map((r) => [r.item.id, r]));
@@ -179,7 +213,7 @@ function cell(value: string | number) {
  */
 function unattachedStampsLine(objects: BoardObject[]) {
   const live = objects.filter((o) => !o.deleted);
-  const itemIds = new Set(live.filter((o) => o.type === 'sticky' || o.type === 'text').map((o) => o.id));
+  const itemIds = new Set(live.filter(isItem).map((o) => o.id));
   const counts = new Map<StampKind, number>();
   for (const o of live) {
     if (o.type === 'stamp' && !(o.targetId && itemIds.has(o.targetId))) {

@@ -24,13 +24,14 @@ function base(id: string, x: number, y: number) {
   };
 }
 
-const section = (id: string, title: string, x: number, y: number): BoardObject => ({
+const section = (id: string, title: string, x: number, y: number, parentId: string | null = null, w = 500, h = 400): BoardObject => ({
   ...base(id, x, y),
   type: 'section',
-  w: 500,
-  h: 400,
+  w,
+  h,
   title,
   color: 'gray',
+  parentId,
 });
 
 const sticky = (id: string, text: string, x: number, y: number, parentId: string | null = null): BoardObject => ({
@@ -250,5 +251,48 @@ describe('ファイル名', () => {
   it('ボード名と日付。ファイル名に使えない文字は除く', () => {
     expect(csvFileName('10月の/振り返り?', new Date('2026-10-25T15:30:00'))).toBe('10月の 振り返り_20261025.csv');
     expect(csvFileName('  ', new Date('2026-10-25T15:30:00'))).toBe('ボード_20261025.csv');
+  });
+});
+
+describe('入れ子のセクション', () => {
+  const flow: BoardObject[] = [
+    section('sales', '1. 販売プロセス', 0, 0, null, 3000, 2000),
+    section('rx', '処方', 100, 100, 'sales', 1500, 800),
+    section('form', '解約フォーム入力', 200, 200, 'rx', 600, 400),
+    section('blank', '', 2000, 100, 'sales', 800, 800),
+    sticky('first', '最初', 1000, 150, 'rx'),
+    sticky('in-form', 'フォーム', 250, 300, 'form'),
+    sticky('later', '後', 300, 1500, 'sales'),
+    sticky('in-blank', '名前なし', 2100, 300, 'blank'),
+    sticky('memo', 'メモ', 0, 3000),
+  ];
+
+  it('親のセクションの中で、子のセクションを1つのまとまりとして読む順に並べる', () => {
+    expect(orderRows(flow).map((r) => r.item.id)).toEqual(['in-form', 'first', 'in-blank', 'later', 'memo']);
+  });
+
+  it('「セクション」の列に、外側から順に「 > 」でつないで書く。名前のない途中のセクションは「（無題）」', () => {
+    const csv = buildBoardCsv('業務フロー', flow, [], new Date('2026-11-12T10:00:00'));
+    expect(csv).toContain('\r\n1,1. 販売プロセス > 処方 > 解約フォーム入力,付箋,フォーム,');
+    expect(csv).toContain('\r\n2,1. 販売プロセス > 処方,付箋,最初,');
+    expect(csv).toContain('\r\n3,1. 販売プロセス > （無題）,付箋,名前なし,');
+    expect(csv).toContain('\r\n4,1. 販売プロセス,付箋,後,');
+    expect(csv).toContain('\r\n5,,付箋,メモ,');
+    expect(csv).toContain('入れ子のセクションは「外側 > 内側」のように外側から順につないでいます。');
+  });
+
+  it('親子が循環しているセクションの中身も落とさない', () => {
+    const rows = orderRows([section('a', 'A', 0, 0, 'b'), section('b', 'B', 0, 0, 'a'), sticky('x', '中', 50, 50, 'a')]);
+    expect(rows.map((r) => r.item.id)).toEqual(['x']);
+  });
+});
+
+describe('図形', () => {
+  it('付箋・テキストと同じく表に入れ、「種類」に形を書く', () => {
+    const shape: BoardObject = { ...base('s1', 0, 0), type: 'shape', w: 160, h: 120, shape: 'diamond', text: '承認？', color: 'white', parentId: null };
+    const csv = buildBoardCsv('フロー', [shape], [], new Date('2026-11-29T12:00:00'));
+    expect(csv).toContain('図形（ひし形）');
+    expect(csv).toContain('承認？');
+    expect(csv).toContain('白');
   });
 });

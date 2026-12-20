@@ -17,7 +17,7 @@ const SPDX_URLS = {
 };
 
 // 本番で使うパッケージ（devDependencies を除く）の場所を、依存の依存まで含めて一覧にする
-const listing = execFileSync('npm', ['ls', '--omit=dev', '--all', '--parseable'], {
+const listing = execFileSync('pnpm', ['ls', '--prod', '--depth', 'Infinity', '--parseable'], {
   cwd: root,
   encoding: 'utf8',
   stdio: ['ignore', 'pipe', 'ignore'],

@@ -3,18 +3,15 @@ import { useEffect, useRef } from 'react';
 import { STICKY_COLORS, TEXT_COLORS, TEXT_LINE_HEIGHT } from '../constants';
 import { useT } from '../i18n';
 import { isImeComposing } from '../lib/isTyping';
-import type { BoardObject, ConnectorObject } from '../types';
+import { CONNECTOR_SIDES, type BoardObject, type ConnectorObject, type ConnectorSide } from '../types';
 import { useTextEditing, type ObjectPointerDown } from './BoardObjects';
-import { connectorLine, isBox, lineBetween, type Line } from './geometry';
+import { beginReattach } from './connectDrag';
+import { connectorLabelSide, connectorRoute, isBox, reattachRoute, routeBetween, routeMidpoint, routePath, sideMidpoint, type Point, type Rect } from './geometry';
 import { usePreview } from './PlacementPreview';
 import { useBoard } from './store';
 
 /** 矢印のラベルの長さの上限（Firestore のルールと合わせる） */
 export const CONNECTOR_LABEL_MAX = 50;
-
-function midpoint(l: Line) {
-  return { x: (l.x1 + l.x2) / 2, y: (l.y1 + l.y2) / 2 };
-}
 
 /** 矢じりの形（線の先端に付ける）。色は CSS で付ける。 */
 function ArrowMarkers() {
@@ -26,7 +23,9 @@ function ArrowMarkers() {
           id={`connector-arrow-${kind}`}
           className={`connector-arrow connector-arrow-${kind}`}
           viewBox="0 0 10 10"
-          refX="9"
+          // 矢じりの先を線の端より少し先に出し、線の丸い端（stroke-linecap: round）を矢じりの中に隠す。
+          // 先の付近は矢じりが細いので、9 などにすると線の端が矢じりの先からはみ出して見える
+          refX="7.5"
           refY="5"
           markerWidth="5"
           markerHeight="5"
@@ -81,32 +80,36 @@ export function ConnectorLayer({
   selectedIds,
   editingId,
   onPointerDown,
+  toCanvas,
 }: {
   connectors: ConnectorObject[];
   objects: Record<string, BoardObject>;
   selectedIds: Set<string>;
   editingId: string | null;
   onPointerDown: ObjectPointerDown;
+  toCanvas: (clientX: number, clientY: number) => { x: number; y: number };
 }) {
   const t = useT();
+  const reattach = usePreview((s) => s.reattach);
+  const zoom = useBoard((s) => s.viewport.zoom);
   const drawn = connectors
-    .map((c) => ({ c, line: connectorLine(c, objects) }))
-    .filter((d): d is { c: ConnectorObject; line: Line } => d.line !== null);
+    .map((c) => ({ c, route: reattach?.id === c.id ? reattachRoute(c, objects, reattach) : connectorRoute(c, objects) }))
+    .filter((d): d is { c: ConnectorObject; route: Point[] } => d.route !== null);
+  // 矢印を1本だけ選んでいるときは、両端に取っ手を出す（ドラッグでつなぎ直す）
+  const handles = selectedIds.size === 1 && !editingId ? drawn.find((d) => selectedIds.has(d.c.id)) : undefined;
   if (drawn.length === 0) return null;
   return (
     <>
       <svg className="connector-layer">
         <ArrowMarkers />
-        {drawn.map(({ c, line }) => {
+        {drawn.map(({ c, route }) => {
           const selected = selectedIds.has(c.id);
+          const d = routePath(route);
           return (
             <g key={c.id} className={`connector${selected ? ' selected' : ''}`} data-id={c.id}>
-              <line
+              <path
                 className="connector-hit"
-                x1={line.x1}
-                y1={line.y1}
-                x2={line.x2}
-                y2={line.y2}
+                d={d}
                 onPointerDown={(e) => onPointerDown(e, c.id)}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
@@ -114,28 +117,49 @@ export function ConnectorLayer({
                 }}
               >
                 <title>{t('connector.title')}</title>
-              </line>
-              <line
+              </path>
+              <path
                 className="connector-line"
-                x1={line.x1}
-                y1={line.y1}
-                x2={line.x2}
-                y2={line.y2}
+                d={d}
                 markerEnd={`url(#connector-arrow-${selected ? 'selected' : 'default'})`}
                 markerStart={c.bothEnds ? `url(#connector-arrow-${selected ? 'selected' : 'default'})` : undefined}
               />
             </g>
           );
         })}
+        {handles &&
+          (['from', 'to'] as const).map((end) => {
+            const p = end === 'from' ? handles.route[0] : handles.route[handles.route.length - 1];
+            return (
+              <circle
+                key={end}
+                className="connector-end-handle"
+                cx={p.x}
+                cy={p.y}
+                r={6 / zoom}
+                strokeWidth={2 / zoom}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.stopPropagation();
+                  e.preventDefault();
+                  beginReattach(handles.c.id, end, toCanvas);
+                }}
+              >
+                <title>{t('connector.endHandle')}</title>
+              </circle>
+            );
+          })}
       </svg>
-      {drawn.map(({ c, line }) => {
+      {drawn.map(({ c, route }) => {
         const editing = editingId === c.id;
         if (!editing && !c.label) return null;
-        const m = midpoint(line);
+        const m = routeMidpoint(route);
+        // 同じ2つをつなぐ矢印が何本かあるときは、テキストを線の外側に置く（ほかの矢印のテキストと重ならないように）
+        const side = connectorLabelSide(c, objects);
         return (
           <div
             key={c.id}
-            className={`connector-label-box${selectedIds.has(c.id) ? ' selected' : ''}`}
+            className={`connector-label-box${side ? ` outside-${side}` : ''}${selectedIds.has(c.id) ? ' selected' : ''}`}
             style={{ left: m.x, top: m.y }}
             onPointerDown={(e) => {
               if (!editing) onPointerDown(e, c.id);
@@ -153,20 +177,60 @@ export function ConnectorLayer({
   );
 }
 
+/** 吸着の点（辺の真ん中）。乗せている辺の点を強調する。拡大率によらず同じ大きさに見せる。 */
+function SideDots({ box, active, zoom }: { box: Rect; active: ConnectorSide | null; zoom: number }) {
+  return (
+    <>
+      {CONNECTOR_SIDES.map((side) => {
+        const m = sideMidpoint(box, side);
+        return (
+          <circle
+            key={side}
+            className={`connect-side-dot${active === side ? ' active' : ''}`}
+            cx={m.x}
+            cy={m.y}
+            r={(active === side ? 6 : 4.5) / zoom}
+            strokeWidth={1.5 / zoom}
+          />
+        );
+      })}
+    </>
+  );
+}
+
 /**
  * 矢印を伸ばしている途中の線と、離したらつながる先の枠（なければ、離すとできる付箋を半透明で）。
  * 「矢印」のツールでは、押すと矢印を伸ばせるものに枠を出す。画像の書き出しには写さない。
  */
 export function ConnectPreview({ objects }: { objects: Record<string, BoardObject> }) {
   const t = useT();
+  const lineStyle = useBoard((s) => s.connectorLineStyle);
+  const zoom = useBoard((s) => s.viewport.zoom);
   const connect = usePreview((s) => s.connect);
   const hoverId = usePreview((s) => s.hover);
+  const hoverSide = usePreview((s) => s.hoverSide);
+  const reattach = usePreview((s) => s.reattach);
+  // 矢印の端をつなぎ直している途中：離すとつながる先の枠と、吸着の点
+  if (reattach) {
+    const c = objects[reattach.id];
+    const target = reattach.targetId ? objects[reattach.targetId] : null;
+    if (!target || !isBox(target) || c?.type !== 'connector') return null;
+    return (
+      <div className="ghost connect-preview">
+        <svg className="connector-layer">
+          <rect className="connect-target" x={target.x - 4} y={target.y - 4} width={target.w + 8} height={target.h + 8} rx={8} />
+          <SideDots box={target} active={reattach.side} zoom={zoom} />
+        </svg>
+      </div>
+    );
+  }
   const hover = !connect && hoverId ? objects[hoverId] : null;
   if (hover && isBox(hover)) {
     return (
       <div className="ghost connect-preview">
         <svg className="connector-layer">
           <rect className="connect-target" x={hover.x - 4} y={hover.y - 4} width={hover.w + 8} height={hover.h + 8} rx={8} />
+          <SideDots box={hover} active={hoverSide} zoom={zoom} />
         </svg>
       </div>
     );
@@ -177,7 +241,7 @@ export function ConnectPreview({ objects }: { objects: Record<string, BoardObjec
   const target = connect.targetId ? objects[connect.targetId] : null;
   const box = target && isBox(target) ? target : null;
   const to = box ?? (connect.ghost ? { x: connect.ghost.x, y: connect.ghost.y, w: connect.ghost.w, h: connect.ghost.h } : { x: connect.x, y: connect.y, w: 0, h: 0 });
-  const line = lineBetween(from, to);
+  const route = routeBetween(from, to, lineStyle, connect.fromSide, box ? connect.toSide : null);
   return (
     <div className="ghost connect-preview">
       {!box && connect.ghost?.look.kind === 'sticky' && (
@@ -214,13 +278,12 @@ export function ConnectPreview({ objects }: { objects: Record<string, BoardObjec
         {box && (
           <rect className="connect-target" x={box.x - 4} y={box.y - 4} width={box.w + 8} height={box.h + 8} rx={8} />
         )}
-        {line && (
-          <line
+        {connect.fromSide && <SideDots box={from} active={connect.fromSide} zoom={zoom} />}
+        {box && <SideDots box={box} active={connect.toSide} zoom={zoom} />}
+        {route && (
+          <path
             className="connector-line connector-preview-line"
-            x1={line.x1}
-            y1={line.y1}
-            x2={line.x2}
-            y2={line.y2}
+            d={routePath(route)}
             markerEnd="url(#connector-arrow-preview)"
           />
         )}

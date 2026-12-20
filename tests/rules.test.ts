@@ -1,4 +1,4 @@
-// Firestore セキュリティルールのテスト。`npm run test:rules` でエミュレーター上で実行する。
+// Firestore セキュリティルールのテスト。`pnpm test:rules` でエミュレーター上で実行する。
 import {
   assertFails,
   assertSucceeds,
@@ -85,6 +85,10 @@ function textData(uid = 'alice') {
     autoWidth: true,
     parentId: null,
   };
+}
+
+function shapeData(uid = 'alice') {
+  return { type: 'shape', ...common(uid), w: 160, h: 96, shape: 'rect', text: '受付', color: 'white', parentId: null };
 }
 
 const IMAGE_ID = 'ImAgEiDiMaGeIdImAgE1';
@@ -239,11 +243,54 @@ describe('オブジェクト', () => {
     await assertSucceeds(setDoc(doc(bob(), 'boards', BOARD_ID, 'objects', 'StAmPiDsTaMpIdStAmP1'), stampData('bob')));
   });
 
+  it('セクションは親のセクション（入れ子）を持てる。項目がない古いセクションも作成・編集できる', async () => {
+    await seedBoard();
+    const parentRef = doc(bob(), 'boards', BOARD_ID, 'objects', 'SeCtIoNiDsEcTiOnId01');
+    const childRef = doc(bob(), 'boards', BOARD_ID, 'objects', 'SeCtIoNiDsEcTiOnId02');
+    await assertSucceeds(setDoc(parentRef, { ...sectionData('bob'), parentId: null }));
+    await assertSucceeds(setDoc(childRef, { ...sectionData('bob'), parentId: 'SeCtIoNiDsEcTiOnId01' }));
+    await assertSucceeds(updateDoc(childRef, { parentId: null, x: 10, ...touch('bob') }));
+    await seed((db) => setDoc(doc(db, 'boards', BOARD_ID, 'objects', 'SeCtIoNiDsEcTiOnId03'), sectionData()));
+    const oldRef = doc(bob(), 'boards', BOARD_ID, 'objects', 'SeCtIoNiDsEcTiOnId03');
+    await assertSucceeds(updateDoc(oldRef, { x: 100, ...touch('bob') }));
+    await assertSucceeds(updateDoc(oldRef, { parentId: 'SeCtIoNiDsEcTiOnId01', ...touch('bob') }));
+  });
+
+  it('セクションの親に不正な値・自分自身は入れられない', async () => {
+    await seedBoard();
+    const ref = doc(alice(), 'boards', BOARD_ID, 'objects', 'SeCtIoNiDsEcTiOnId01');
+    await assertFails(setDoc(ref, { ...sectionData(), parentId: 123 }));
+    await assertFails(setDoc(ref, { ...sectionData(), parentId: '' }));
+    await assertFails(setDoc(ref, { ...sectionData(), parentId: 'x'.repeat(41) }));
+    await assertFails(setDoc(ref, { ...sectionData(), parentId: 'SeCtIoNiDsEcTiOnId01' }));
+    await assertSucceeds(setDoc(ref, { ...sectionData(), parentId: null }));
+    await assertFails(updateDoc(ref, { parentId: 'SeCtIoNiDsEcTiOnId01', ...touch('alice') }));
+  });
+
   it('テキストを作成・編集できる', async () => {
     await seedBoard();
     const ref = doc(bob(), 'boards', BOARD_ID, 'objects', 'TeXtIdTeXtIdTeXtId01');
     await assertSucceeds(setDoc(ref, textData('bob')));
     await assertSucceeds(updateDoc(ref, { text: '今日のお題', fontSize: 56, color: 'blue', w: 400, h: 90, ...touch('bob') }));
+  });
+
+  it('図形を作成し、形・色・大きさ・文字を変えられる', async () => {
+    await seedBoard();
+    const ref = doc(bob(), 'boards', BOARD_ID, 'objects', 'ShApEiDsHaPeIdShApE1');
+    await assertSucceeds(setDoc(ref, shapeData('bob')));
+    await assertSucceeds(updateDoc(ref, { shape: 'diamond', color: 'blue', w: 200, h: 140, text: '承認？', ...touch('bob') }));
+    await assertSucceeds(updateDoc(ref, { shape: 'ellipse', ...touch('bob') }));
+  });
+
+  it('図形に不正な値は入れられない', async () => {
+    await seedBoard();
+    const ref = doc(alice(), 'boards', BOARD_ID, 'objects', 'ShApEiDsHaPeIdShApE2');
+    await assertFails(setDoc(ref, { ...shapeData(), shape: 'star' }));
+    await assertFails(setDoc(ref, { ...shapeData(), color: 'black' }));
+    await assertFails(setDoc(ref, { ...shapeData(), w: 10 }));
+    await assertFails(setDoc(ref, { ...shapeData(), fontSize: 24 }));
+    const { shape: _shape, ...noShape } = shapeData();
+    await assertFails(setDoc(ref, noShape));
   });
 
   it('テキストに不正な値は入れられない', async () => {
@@ -362,6 +409,14 @@ describe('オブジェクト', () => {
     await assertSucceeds(updateDoc(ref, { fromId: 'OtHeRsTiCkYoThErStI', toId: STICKY_ID, ...touch('bob') }));
     await assertSucceeds(updateDoc(ref, { bothEnds: true, ...touch('bob') }));
     await assertFails(updateDoc(ref, { bothEnds: 'yes', ...touch('bob') }));
+    await assertSucceeds(updateDoc(ref, { lineStyle: 'elbow', ...touch('bob') }));
+    await assertSucceeds(updateDoc(ref, { lineStyle: 'straight', ...touch('bob') }));
+    await assertFails(updateDoc(ref, { lineStyle: 'curved', ...touch('bob') }));
+    await assertFails(updateDoc(ref, { lineStyle: true, ...touch('bob') }));
+    await assertSucceeds(updateDoc(ref, { fromSide: 'bottom', toSide: 'left', ...touch('bob') }));
+    await assertSucceeds(updateDoc(ref, { fromSide: null, toSide: null, ...touch('bob') }));
+    await assertFails(updateDoc(ref, { fromSide: 'center', ...touch('bob') }));
+    await assertFails(updateDoc(ref, { toSide: 1, ...touch('bob') }));
     await assertSucceeds(updateDoc(ref, { deleted: true, ...touch('bob') }));
   });
 

@@ -15,14 +15,19 @@
 <img src="docs/images/features/sticky-ja.png" align="left" width="380" alt="見出しの下の「アイデア」というセクションに、7色の付箋が並んでいます">
 
 **🗒 付箋とセクション**<br>
-7色の付箋を貼り、セクションで囲んでまとめられます。お題や見出しには、背景のないテキストも使えます。図形（シェイプ）も追加予定です。
+7色の付箋を貼り、セクションで囲んでまとめられます。セクションの中にセクションを入れる（入れ子にする）こともできます。お題や見出しには、背景のないテキストも使えます。
 
 <br clear="all"><br>
 
 <img src="docs/images/features/arrow-ja.gif" align="left" width="400" alt="付箋の＋をドラッグして別の付箋に矢印をつなぎ、何もないところで離して新しい付箋を作っているところ">
 
 **➡️ 矢印**<br>
-付箋の ＋ をドラッグして、ほかの付箋につなげます。何もないところで離すと、つながった新しい付箋ができます。付箋を動かすと、矢印もついてきます。
+付箋の ＋ をドラッグして、ほかの付箋につなげます。何もないところで離すと、つながった新しい付箋ができます。付箋を動かすと、矢印もついてきます。線はまっすぐな線と曲がる線から選べ、上下左右のどの辺につなぐかも選べます。
+
+<br clear="all"><br>
+
+**🔷 図形**<br>
+フローチャート用の四角・角丸・ひし形・丸を8色で置けます。中に文字を書け、大きさも自由に変えられ、矢印でつなげます。R・O キーでも置けます。
 
 <br clear="all"><br>
 
@@ -79,7 +84,7 @@ Google の Noto Emoji の動く絵文字9種類と、自分のプロフィール
 
 ## 必要なもの
 
-- Node.js 20 以上
+- Node.js と pnpm（Node の版は [.tool-versions](.tool-versions)、pnpm の版は `package.json` の `packageManager` で決めています。Corepack を使う場合は `corepack enable` で合った版の pnpm が使われます）
 - JDK 21（Firestore エミュレーター用）
   - macOS: `brew install openjdk@21`（PATH の設定は不要です。`scripts/firebase.mjs` がプロジェクトの中でだけ使います）
   - 別の場所に入れた場合は、`JAVA_HOME` を設定してください
@@ -91,14 +96,14 @@ firebase-tools はプロジェクトの devDependency に含まれているの�
 Firebase Local Emulator Suite（手元で動く Firebase）を使うので、Firebase のプロジェクトがなくても試せます。
 
 ```bash
-npm install
-npm run dev
+pnpm install
+pnpm dev
 ```
 
 - アプリ：http://localhost:5173
 - エミュレーターの管理画面：http://127.0.0.1:4000（Firestore のデータやログインしたユーザーを確認できます）
 
-`npm run dev` を実行すると、Auth・Firestore・Storage のエミュレーターと Vite の開発サーバーが同時に起動します。プロジェクトは `demo-nboard`（エミュレーター専用のデモプロジェクト）なので、本物の Firebase には接続しません。エミュレーターのデータは終了時に `.emulator-data/` に保存され、次に起動したときに読み込まれます。
+`pnpm dev` を実行すると、Auth・Firestore・Storage のエミュレーターと Vite の開発サーバーが同時に起動します。プロジェクトは `demo-nboard`（エミュレーター専用のデモプロジェクト）なので、本物の Firebase には接続しません。エミュレーターのデータは終了時に `.emulator-data/` に保存され、次に起動したときに読み込まれます。
 
 ### ログイン（エミュレーター）
 
@@ -113,10 +118,25 @@ await __nboardSignIn('bob@example.com', '佐藤 ボブ')
 ## セキュリティルールのテスト
 
 ```bash
-npm run test:rules
+pnpm test:rules
 ```
 
-[tests/rules.test.ts](tests/rules.test.ts) を Firestore エミュレーター上で実行します。`npm run dev` の実行中なら起動しているエミュレーターを使い、そうでなければ一時的に起動します。テスト用の別のプロジェクト ID を使うので、開発中のデータには影響しません。ドメインの制限、ボードの一覧を取得できないこと、作成者だけがボードを削除できること、項目ごとの値の検証などを確認しています。
+[tests/rules.test.ts](tests/rules.test.ts) を Firestore エミュレーター上で実行します。`pnpm dev` の実行中なら起動しているエミュレーターを使い、そうでなければ一時的に起動します。テスト用の別のプロジェクト ID を使うので、開発中のデータには影響しません。ドメインの制限、ボードの一覧を取得できないこと、作成者だけがボードを削除できること、項目ごとの値の検証などを確認しています。
+
+## 依存パッケージの制限（サプライチェーン攻撃対策）
+
+[pnpm-workspace.yaml](pnpm-workspace.yaml) で、次の2つを制限しています。
+
+- **公開から 3 日たっていない版は入れません**（`minimumReleaseAge`）。乗っ取られたパッケージの悪い版は、多くが公開から数日のうちに見つかって取り下げられるためです。依存を足したり上げたりした直後に `minimumReleaseAge` のエラーが出たら、少し待ってからやり直してください
+- **依存パッケージの install スクリプトは動かしません**（`allowBuilds`）。新しい依存で「Ignored build scripts」と出たら、本当に必要なものだけを `pnpm approve-builds` で許可してください
+
+依存の更新は、Dependabot が毎週 PR を作ります（[.github/dependabot.yml](.github/dependabot.yml)。こちらも公開から 3 日待ちます）。
+
+### CI（GitHub Actions）
+
+PR を出すと、[.github/workflows/ci.yml](.github/workflows/ci.yml) が、依存の install（`--frozen-lockfile`）、ビルド（型チェックを含む）、Firestore エミュレーター上でのテストを実行します。Action はコミットの SHA で固定し、タグで指定したものがないかも別の job で確かめています。
+
+この CI は GitHub Actions の上でだけ動きます。シークレットは使わず（ダミーの値とエミュレーターで動きます）、デプロイもしません。fork した場合、最初は Actions と Dependabot が止まっているので、使う場合は fork したリポジトリの Actions タブと Settings で有効にしてください。組織で使える Action を制限している場合は、`ci.yml` に書いてある Action を許可してください。
 
 ## ログインできるドメインを設定する
 
@@ -126,7 +146,7 @@ npm run test:rules
 VITE_ALLOWED_DOMAINS=your-company.co.jp
 ```
 
-Firestore・Storage のセキュリティルールは環境変数を読めないため、[firestore.rules.template](firestore.rules.template) と [storage.rules.template](storage.rules.template) にこの値を埋め込んで、`firestore.rules` / `storage.rules` を生成しています（`npm run rules:build`）。エミュレーターの起動前とデプロイ前に自動で生成されるので、生成されたファイルは直接編集しないでください。
+Firestore・Storage のセキュリティルールは環境変数を読めないため、[firestore.rules.template](firestore.rules.template) と [storage.rules.template](storage.rules.template) にこの値を埋め込んで、`firestore.rules` / `storage.rules` を生成しています（`pnpm rules:build`）。エミュレーターの起動前とデプロイ前に自動で生成されるので、生成されたファイルは直接編集しないでください。
 
 ## アプリの名前・説明・アイコンを変える
 
@@ -158,23 +178,23 @@ VITE_APP_TAGLINE_EN=Whiteboard for everyone
 5. デプロイします
 
    ```bash
-   npx firebase login
-   npm run deploy
+   pnpm exec firebase login
+   pnpm run deploy
    ```
 
-   `npm run deploy` は、本番用のルールを生成し、画面をビルドして、Hosting と Firestore・Storage のルール・インデックスをデプロイします。デプロイのあとは、`npm run rules:build` で手元用のルールに戻してください。
+   `pnpm run deploy` は、本番用のルールを生成し、画面をビルドして、Hosting と Firestore・Storage のルール・インデックスをデプロイします。デプロイのあとは、`pnpm rules:build` で手元用のルールに戻してください。
 
 ## よく使うコマンド
 
 | コマンド | 内容 |
 |---|---|
-| `npm run dev` | エミュレーターと開発サーバーを起動 |
-| `npm run emulators` | エミュレーターだけを起動 |
-| `npm run test:rules` | セキュリティルールのテスト |
-| `npx vitest run` | ユニットテスト |
-| `npm run typecheck` | 型チェック |
-| `npm run build` | 本番用にビルド（`.env.production` を使用） |
-| `npm run deploy` | 本番にデプロイ |
+| `pnpm dev` | エミュレーターと開発サーバーを起動 |
+| `pnpm emulators` | エミュレーターだけを起動 |
+| `pnpm test:rules` | セキュリティルールのテスト |
+| `pnpm exec vitest run` | ユニットテスト |
+| `pnpm typecheck` | 型チェック |
+| `pnpm build` | 本番用にビルド（`.env.production` を使用） |
+| `pnpm run deploy` | 本番にデプロイ（`pnpm deploy` は pnpm 自体の別のコマンドなので、`run` を省かないでください） |
 
 ## 調整できる値
 
@@ -198,9 +218,7 @@ VITE_APP_TAGLINE_EN=Whiteboard for everyone
 
 ## これから追加する予定の機能
 
-- **シェイプ**：四角、丸、ひし形などの図形。付箋と組み合わせて、フローチャートや図を描けるようにします
-
-などなど
+アイデアや要望は [Issues](https://github.com/ngtmskz/n-board/issues) にお気軽にどうぞ。
 
 ## このプロジェクトについて
 

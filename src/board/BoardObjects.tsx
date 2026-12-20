@@ -1,8 +1,9 @@
 import { MessageSquare } from 'lucide-react';
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import { initials } from '../auth';
 import {
   SECTION_COLORS,
+  SHAPE_COLORS,
   STAMP_SIZE,
   STICKY_COLORS,
   STICKY_SIZE,
@@ -13,13 +14,14 @@ import {
   TEXT_WRITE_DEBOUNCE_MS,
 } from '../constants';
 import { loadImageUrl } from '../data/images';
-import type { ImageObject, SectionObject, StampObject, StickyObject, TextObject } from '../types';
+import type { ImageObject, SectionObject, ShapeKind, ShapeObject, StampObject, StickyObject, TextObject } from '../types';
 import { useT } from '../i18n';
 import { isImeComposing } from '../lib/isTyping';
 import { commitChanges, deleteObjects, saveDraft, setTextAutoWidth, syncTextSize } from './actions';
 import { useCommentCount } from './comments';
 import { LinkedText } from './LinkedText';
 import { usePreview } from './PlacementPreview';
+import { ShapeOutline } from './ShapeOutline';
 import { StampEmoji } from './StampEmoji';
 import { setOverride, settleOverrides, useBoard } from './store';
 
@@ -172,6 +174,119 @@ export function Sticky({
           {commentCount}
         </button>
       )}
+    </div>
+  );
+}
+
+/**
+ * 図形の文字の大きさ。文字を書ける範囲（w × h）に収まる、いちばん大きい大きさを選ぶ。
+ * 1行に入る文字数をおおまかに見積もり、行数 × 行の高さが範囲に収まるかで決める（全角を基準にするので、英数字は余裕がある）。
+ */
+const SHAPE_FONT_SIZES = [18, 15, 13, 11];
+function shapeFontSize(text: string, w: number, h: number) {
+  for (const fs of SHAPE_FONT_SIZES) {
+    const perLine = Math.max(1, Math.floor(w / fs));
+    const lines = text.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / perLine)), 0);
+    if (lines * fs * 1.35 <= h) return fs;
+  }
+  return SHAPE_FONT_SIZES[SHAPE_FONT_SIZES.length - 1];
+}
+
+/** 形ごとの、文字を書く範囲（図形の外枠に対する上下・左右の余白の割合）。ひし形・丸は角が欠けるので内側に寄せる。 */
+const SHAPE_TEXT_INSET: Record<ShapeKind, { x: number; y: number }> = {
+  rect: { x: 0.06, y: 0.08 },
+  rounded: { x: 0.1, y: 0.08 },
+  diamond: { x: 0.24, y: 0.24 },
+  ellipse: { x: 0.15, y: 0.15 },
+};
+
+/** 文字を書ける範囲の幅と高さ */
+function shapeTextArea(item: ShapeObject): [number, number] {
+  const inset = SHAPE_TEXT_INSET[item.shape];
+  return [item.w * (1 - inset.x * 2), item.h * (1 - inset.y * 2)];
+}
+
+function ShapeEditor({ item }: { item: ShapeObject }) {
+  const t = useT();
+  const { value, change, finish } = useTextEditing(item.id, 'text', item.text);
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+  // 文字の量に合わせて高さを変え、図形の上下の真ん中に来るようにする（入力欄は中身を上下にそろえられないため）
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      className="shape-text shape-editor"
+      style={{ fontSize: shapeFontSize(value, ...shapeTextArea(item)) }}
+      value={value}
+      maxLength={2000}
+      placeholder={t('shape.placeholder')}
+      onChange={(e) => change(e.target.value)}
+      onBlur={finish}
+      onKeyDown={(e) => {
+        if (isImeComposing(e)) return;
+        if (e.key === 'Escape' || (e.key === 'Enter' && (e.metaKey || e.ctrlKey))) e.currentTarget.blur();
+      }}
+      onPointerDown={(e) => e.stopPropagation()}
+    />
+  );
+}
+
+/**
+ * 図形（四角・角丸・ひし形・丸）。形は SVG で描き、文字は真ん中にそろえる。
+ * ダブルクリックで文字を書く。1つだけ選んでいるときは、右下の取っ手で大きさを自由に変えられる。
+ */
+export function ShapeBox({
+  item,
+  selected,
+  resizable,
+  editing,
+  onPointerDown,
+  onResizeStart,
+}: {
+  item: ShapeObject;
+  selected: boolean;
+  resizable: boolean;
+  editing: boolean;
+  onPointerDown: ObjectPointerDown;
+  onResizeStart: (e: ReactPointerEvent, id: string) => void;
+}) {
+  const t = useT();
+  const colors = SHAPE_COLORS[item.color];
+  const inset = SHAPE_TEXT_INSET[item.shape];
+  return (
+    <div
+      className={`shape-object shape-${item.shape}${selected ? ' selected' : ''}`}
+      data-id={item.id}
+      style={{ left: item.x, top: item.y, width: item.w, height: item.h }}
+      onPointerDown={(e) => onPointerDown(e, item.id)}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        startEditing(item.id);
+      }}
+    >
+      <ShapeOutline shape={item.shape} w={item.w} h={item.h} fill={colors.fill} stroke={colors.stroke} />
+      <div className="shape-text-area" style={{ inset: `${inset.y * 100}% ${inset.x * 100}%` }}>
+        {editing ? (
+          <ShapeEditor item={item} />
+        ) : item.text ? (
+          <div className="shape-text" style={{ fontSize: shapeFontSize(item.text, ...shapeTextArea(item)) }}>
+            <LinkedText text={item.text} />
+          </div>
+        ) : null}
+      </div>
+      {resizable && <div className="resize-handle" title={t('shape.resize')} onPointerDown={(e) => onResizeStart(e, item.id)} />}
     </div>
   );
 }

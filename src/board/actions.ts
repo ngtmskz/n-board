@@ -1,7 +1,7 @@
 // ボード上の操作。Firestore への書き込みと「元に戻す」の記録をまとめて行う。
 import { create as createStore } from 'zustand';
 import { currentUser, toUserRef } from '../auth';
-import { SECTION_DEFAULT, STAMP_SIZE, STICKY_SIZE, TEXT_DEFAULT, TEXT_LINE_HEIGHT, TEXT_PADDING_Y } from '../constants';
+import { SECTION_DEFAULT, SHAPE_COLORS, SHAPE_DEFAULT_SIZE, STAMP_SIZE, STICKY_SIZE, TEXT_DEFAULT, TEXT_LINE_HEIGHT, TEXT_PADDING_Y } from '../constants';
 import { t } from '../i18n';
 import { getBlob, ref } from 'firebase/storage';
 import { toast } from '../components/Toast';
@@ -13,21 +13,42 @@ import { historyRef, newId } from '../data/refs';
 import { prepareImage, type ImageError } from '../lib/imageFile';
 import type {
   BoardObject,
-  ImageObject,
+  ConnectorLineStyle,
+  ConnectorSide,
   ObjectPatch,
   SectionColor,
   SectionObject,
+  ShapeColor,
+  ShapeKind,
   StampKind,
+  StampObject,
   StickyColor,
   StickyObject,
   TextColor,
-  TextObject,
   TextSize,
 } from '../types';
+import { SHAPE_KINDS } from '../types';
 import { clipPlainText, collectForCopy, encodeClip, PASTE_CASCADE, planDuplicate, planPaste, type ClipItem, type PastePlan } from './clipboard';
-import { connectorDirection, connectorLine, findParentSection, findStampTarget, isConnectable, type ArrowDirection, type Rect } from './geometry';
+import {
+  connectorHeads,
+  connectorRoute,
+  findParentSection,
+  findSectionParent,
+  findStampTarget,
+  isConnectable,
+  isMember,
+  membershipChanges,
+  reparentOnDelete,
+  ridesWithSticky,
+  stampChanges,
+  stampPosition,
+  swapEnds,
+  withDescendants,
+  type HeadDirection,
+  type Rect,
+} from './geometry';
 import { nextStickySlot, type Direction } from './snap';
-import { addCreated, applyLocally, getObjects, useBoard } from './store';
+import { addCreated, applyLocally, clearOverrides, getObjects, setNextConnectorLineStyle, setOverride, settleOverrides, useBoard } from './store';
 import { recordUndo, type UndoChange } from './undo';
 
 let boardId = '';
@@ -44,6 +65,40 @@ export const useNextSticky = createStore<NextSticky>(() => ({
   color: 'yellow',
   w: STICKY_SIZE,
 }));
+
+/**
+ * 次に置く図形の形と色（最後に選んだもの）。ツールバーのアイコンや置く前のプレビューにも出す。
+ * ブラウザに覚えておき、ページを開き直しても前回の形・色で置ける。初めてのときは白いひし形
+ * （ツールバーで付箋・セクションの四角いアイコンと見分けやすく、フロー図の部品だと伝わりやすいため）。
+ */
+interface NextShape {
+  shape: ShapeKind;
+  color: ShapeColor;
+}
+const NEXT_SHAPE_KEY = 'nboard:nextShape';
+const SHAPE_COLOR_NAMES = Object.keys(SHAPE_COLORS) as ShapeColor[];
+
+function loadNextShape(): NextShape {
+  const fallback: NextShape = { shape: 'diamond', color: 'white' };
+  try {
+    const saved = JSON.parse(localStorage.getItem(NEXT_SHAPE_KEY) ?? 'null') as Partial<NextShape> | null;
+    return {
+      shape: SHAPE_KINDS.includes(saved?.shape as ShapeKind) ? (saved!.shape as ShapeKind) : fallback.shape,
+      color: SHAPE_COLOR_NAMES.includes(saved?.color as ShapeColor) ? (saved!.color as ShapeColor) : fallback.color,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export const useNextShape = createStore<NextShape>(() => loadNextShape());
+useNextShape.subscribe((next) => {
+  try {
+    localStorage.setItem(NEXT_SHAPE_KEY, JSON.stringify({ shape: next.shape, color: next.color }));
+  } catch {
+    // 覚えられなくても、開いている間は使える
+  }
+});
 
 export function setActiveBoard(id: string) {
   boardId = id;
@@ -93,28 +148,8 @@ function stickies(objects: Record<string, BoardObject>) {
   return Object.values(objects).filter((o): o is StickyObject => o.type === 'sticky');
 }
 
-/** セクションに所属できるもの（付箋・テキスト・画像）。セクションを動かすと一緒に動く。 */
-export function isMember(o: BoardObject): o is StickyObject | TextObject | ImageObject {
-  return o.type === 'sticky' || o.type === 'text' || o.type === 'image';
-}
-
 function members(objects: Record<string, BoardObject>) {
   return Object.values(objects).filter(isMember);
-}
-
-/**
- * 付箋・テキストがどのセクションに入っているかを位置から決め直し、変わるものの変更を返す。
- * objects には移動後の位置を反映しておく。
- */
-export function membershipChanges(objects: Record<string, BoardObject>, onlyIds?: string[]): UndoChange[] {
-  const secs = sections(objects);
-  const changes: UndoChange[] = [];
-  for (const s of members(objects)) {
-    if (onlyIds && !onlyIds.includes(s.id)) continue;
-    const parentId = findParentSection(s, secs)?.id ?? null;
-    if (parentId !== s.parentId) changes.push({ id: s.id, before: { parentId: s.parentId }, after: { parentId } });
-  }
-  return changes;
 }
 
 /** 同じIDへの変更をひとつにまとめる（before は最初の値、after は最後の値） */
@@ -166,6 +201,32 @@ export function addSticky(x: number, y: number): string {
   return createSticky({ x: x - w / 2, y: y - STICKY_SIZE / 2, w, h: STICKY_SIZE }, color);
 }
 
+/** (x, y) を中心に、次に置く形・色（useNextShape）の図形を置き、すぐ文字を入れられるようにする */
+export function addShape(x: number, y: number): string {
+  const { shape, color } = useNextShape.getState();
+  const { w, h } = SHAPE_DEFAULT_SIZE[shape];
+  const rect = { x: Math.round(x - w / 2), y: Math.round(y - h / 2), w, h };
+  const id = newId();
+  const parent = findParentSection(rect, sections(getObjects()));
+  create(id, { type: 'shape', ...rect, z: nextZ(), shape, text: '', color, parentId: parent?.id ?? null });
+  recordUndo([{ id, before: { deleted: true }, after: { deleted: false } }]);
+  useBoard.setState({ selectedIds: [id], editingId: id });
+  return id;
+}
+
+/** 選んでいる図形の形を変える（大きさはそのまま）。選んだ形は、このあと置く図形にも使う。 */
+export function setShapeKind(ids: string[], shape: ShapeKind) {
+  const objects = getObjects();
+  const changes: UndoChange[] = [];
+  for (const id of ids) {
+    const o = objects[id];
+    if (o?.type !== 'shape' || o.shape === shape) continue;
+    changes.push({ id, before: { shape: o.shape }, after: { shape } });
+  }
+  useNextShape.setState({ shape });
+  commitChanges(changes);
+}
+
 /** 選んでいる付箋の「＋」：同じ色の付箋を、決まった間隔をあけて隣に足す */
 export function addStickyNextTo(id: string, direction: Direction): string | null {
   const objects = getObjects();
@@ -175,22 +236,35 @@ export function addStickyNextTo(id: string, direction: Direction): string | null
   return createSticky(rect, from.color);
 }
 
-/** 同じ向きの矢印がすでにあるか */
-function connected(objects: Record<string, BoardObject>, fromId: string, toId: string) {
-  return Object.values(objects).some((o) => o.type === 'connector' && o.fromId === fromId && o.toId === toId);
+/** 矢印をつなぐ辺（吸着の点に乗せて引いたとき）。ない側は自動。 */
+export interface ConnectorSides {
+  fromSide?: ConnectorSide | null;
+  toSide?: ConnectorSide | null;
+}
+
+/** つなぐ辺の項目（自動の側は項目を書かない） */
+function sideFields({ fromSide, toSide }: ConnectorSides): ConnectorSides {
+  return { ...(fromSide ? { fromSide } : {}), ...(toSide ? { toSide } : {}) };
+}
+
+/** 新しく引く矢印の線の形（直線なら項目を書かない） */
+function newLineStyle(): { lineStyle?: ConnectorLineStyle } {
+  return useBoard.getState().connectorLineStyle === 'elbow' ? { lineStyle: 'elbow' } : {};
 }
 
 /**
- * from から to への矢印を作り、選んだ状態にする。同じものどうし・同じ向きの矢印がすでにあるときは作らない。
+ * from から to への矢印を作り、選んだ状態にする。同じものどうしはつながない。
+ * 同じ向きの矢印がすでにあっても作る（「見積書を送る」「請求書を送る」のような、同じ向きで中身の違うやり取りのため。
+ * 同じ2つをつなぐ矢印は平行にずらして描くので重ならない）。
  * 作った矢印の ID を返す。
  */
-export function addConnector(fromId: string, toId: string): string | null {
+export function addConnector(fromId: string, toId: string, sides: ConnectorSides = {}): string | null {
   const objects = getObjects();
   const from = objects[fromId];
   const to = objects[toId];
-  if (fromId === toId || !from || !to || !isConnectable(from) || !isConnectable(to) || connected(objects, fromId, toId)) return null;
+  if (fromId === toId || !from || !to || !isConnectable(from) || !isConnectable(to)) return null;
   const id = newId();
-  create(id, { type: 'connector', x: 0, y: 0, z: nextZ(), fromId, toId, label: '' });
+  create(id, { type: 'connector', x: 0, y: 0, z: nextZ(), fromId, toId, label: '', ...newLineStyle(), ...sideFields(sides) });
   recordUndo([{ id, before: { deleted: true }, after: { deleted: false } }]);
   useBoard.setState({ selectedIds: [id], editingId: null });
   return id;
@@ -220,7 +294,7 @@ export function connectedLook(fromId: string): ConnectedLook | null {
  * 矢印を伸ばして何もないところで離したとき：rect の位置に、元と同じ種類のもの（connectedLook）を作り、矢印でつなぐ。
  * 元に戻すは1回で両方消える。作ったものはすぐ文字を入れられるようにする。
  */
-export function addConnectedItem(fromId: string, rect: Rect): string | null {
+export function addConnectedItem(fromId: string, rect: Rect, fromSide: ConnectorSide | null = null): string | null {
   const objects = getObjects();
   const look = connectedLook(fromId);
   if (!objects[fromId] || !look) return null;
@@ -232,7 +306,7 @@ export function addConnectedItem(fromId: string, rect: Rect): string | null {
     create(id, { type: 'text', ...rect, z: nextZ(), text: '', fontSize: look.fontSize, color: look.color, autoWidth: true, parentId });
   }
   const connectorId = newId();
-  create(connectorId, { type: 'connector', x: 0, y: 0, z: nextZ(), fromId, toId: id, label: '' });
+  create(connectorId, { type: 'connector', x: 0, y: 0, z: nextZ(), fromId, toId: id, label: '', ...newLineStyle(), ...sideFields({ fromSide }) });
   recordUndo([
     { id, before: { deleted: true }, after: { deleted: false } },
     { id: connectorId, before: { deleted: true }, after: { deleted: false } },
@@ -244,33 +318,71 @@ export function addConnectedItem(fromId: string, rect: Rect): string | null {
 }
 
 /**
- * 矢印の向きを、画面で見たままの向きで変える（→ ← ↔、縦に近い矢印なら ↓ ↑ ↕）。
- * → / ← はつなぎ元とつなぎ先を入れ替えて表し、↔ は両向きにする。
+ * 矢印の向きを、画面で見たままの向きで変える。head は矢じりを向けたい向き（→ ← ↓ ↑）か、両向き。
+ * 片向きは、矢じりが付くつなぎ先がその向きを向く側になるよう、つなぎ元とつなぎ先を入れ替えて表す。
+ * 曲がる線では両端の線分の向きが違うことがある（右に出て下に入る L 字なら、↓ と ← を選べる）。
+ * どちらの端もその向きを向かない矢印は変えない。'swap' は、片向きのまま矢じりを反対の端に移す。
  */
-export function setConnectorDirection(ids: string[], direction: ArrowDirection) {
+export function setConnectorHead(ids: string[], head: HeadDirection | 'both' | 'swap') {
   const objects = getObjects();
   const changes: UndoChange[] = [];
   for (const id of ids) {
     const o = objects[id];
     if (o?.type !== 'connector') continue;
-    const line = connectorLine(o, objects);
-    if (!line) continue;
-    const current = connectorDirection(o, line).direction;
-    if (current === direction) continue;
+    const route = connectorRoute(o, objects);
+    if (!route) continue;
+    const heads = connectorHeads(route);
     const before: ObjectPatch = { bothEnds: !!o.bothEnds };
-    const after: ObjectPatch = { bothEnds: direction === 'both' };
-    // 片向きにするときは、矢じりが付くつなぎ先が、選んだ向きの側（→ なら右、← なら左）になるように入れ替える
-    if (direction !== 'both') {
-      const toIsForward = connectorDirection({ ...o, bothEnds: false }, line).direction === 'forward';
-      if (toIsForward !== (direction === 'forward')) {
-        before.fromId = o.fromId;
-        before.toId = o.toId;
-        after.fromId = o.toId;
-        after.toId = o.fromId;
+    const after: ObjectPatch = { bothEnds: head === 'both' };
+    if (head === 'swap') {
+      // 両端が同じ向きを向く通り道では、向きでは選べないので、矢じりを反対の端に移す
+      swapEnds(o, before, after, route, objects);
+    } else if (head !== 'both') {
+      if (heads.to === head) {
+        if (!o.bothEnds) continue;
+      } else if (heads.from === head) {
+        swapEnds(o, before, after, route, objects);
+      } else {
+        continue;
       }
+    } else if (o.bothEnds) {
+      continue;
     }
     changes.push({ id, before, after });
   }
+  commitChanges(changes);
+}
+
+/**
+ * 矢印の片方の端を、別のもの（または同じものの別の辺）につなぎ直す。side が null なら辺は自動。
+ * もう片方の端と同じもの・つなげないもののときは変えない。変えたら true。
+ */
+export function reattachConnector(id: string, end: 'from' | 'to', targetId: string, side: ConnectorSide | null): boolean {
+  const objects = getObjects();
+  const o = objects[id];
+  const target = objects[targetId];
+  if (o?.type !== 'connector' || !target || !isConnectable(target)) return false;
+  const otherId = end === 'from' ? o.toId : o.fromId;
+  if (targetId === otherId) return false;
+  const idKey = end === 'from' ? 'fromId' : 'toId';
+  const sideKey = end === 'from' ? 'fromSide' : 'toSide';
+  if (o[idKey] === targetId && (o[sideKey] ?? null) === side) return false;
+  const before: ObjectPatch = { [idKey]: o[idKey], [sideKey]: o[sideKey] ?? null };
+  const after: ObjectPatch = { [idKey]: targetId, [sideKey]: side };
+  commitChanges([{ id, before, after }]);
+  return true;
+}
+
+/** 矢印の線の形（直線・曲がる線）を変える。選んだ形は、このあと新しく引く矢印にも使う。 */
+export function setConnectorLineStyle(ids: string[], lineStyle: ConnectorLineStyle) {
+  const objects = getObjects();
+  const changes: UndoChange[] = [];
+  for (const id of ids) {
+    const o = objects[id];
+    if (o?.type !== 'connector' || (o.lineStyle ?? 'straight') === lineStyle) continue;
+    changes.push({ id, before: { lineStyle: o.lineStyle ?? 'straight' }, after: { lineStyle } });
+  }
+  setNextConnectorLineStyle(lineStyle);
   commitChanges(changes);
 }
 
@@ -282,23 +394,22 @@ export function defaultSectionRect(cx: number, cy: number): Rect {
 
 export function addSection(rect: Rect): string {
   const id = newId();
+  const box = { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h) };
   const section: Omit<SectionObject, 'createdBy' | 'createdAt' | 'updatedBy' | 'updatedAt' | 'deleted' | 'locked'> = {
     id,
     type: 'section',
-    x: Math.round(rect.x),
-    y: Math.round(rect.y),
-    w: Math.round(rect.w),
-    h: Math.round(rect.h),
+    ...box,
     // セクションは付箋より奥に表示するが、セクション同士は新しいものを手前にする
     z: nextZ(),
     title: t('section.defaultTitle'),
     color: 'gray',
+    parentId: findSectionParent(box, sections(getObjects()))?.id ?? null,
   };
   const { id: _omit, ...data } = section;
   create(id, data);
-  // セクションの範囲内にある付箋を取り込む
+  // セクションの範囲内にある付箋・小さいセクション・スタンプを取り込む
   const objects = { ...getObjects(), [id]: { ...section, deleted: false, locked: false } as SectionObject };
-  const adopt = membershipChanges(objects);
+  const adopt = [...membershipChanges(objects), ...stampChanges(objects)];
   if (adopt.length) patchObjects(boardId, adopt.map((c) => ({ id: c.id, patch: c.after }))).catch(report);
   recordUndo([{ id, before: { deleted: true }, after: { deleted: false } }, ...adopt]);
   useBoard.setState({ selectedIds: [id], editingId: null });
@@ -480,17 +591,10 @@ export function deleteObjects(ids: string[]) {
   const objects = getObjects();
   const changes: UndoChange[] = [];
   for (const id of ids) {
-    const obj = objects[id];
-    if (!obj) continue;
-    changes.push({ id, before: { deleted: false }, after: { deleted: true } });
-    if (obj.type === 'section') {
-      // セクションを消しても中の付箋・テキストは残す（セクションから外すだけ）
-      for (const s of members(objects)) {
-        if (s.parentId === id) changes.push({ id: s.id, before: { parentId: id }, after: { parentId: null } });
-      }
-    }
+    if (objects[id]) changes.push({ id, before: { deleted: false }, after: { deleted: true } });
   }
-  commitChanges(mergeChanges(changes));
+  // セクションを消しても中のもの（付箋・テキスト・画像・セクション）と付いたスタンプは残し、残る一番近い親のセクションに入れ直す
+  commitChanges(mergeChanges([...changes, ...reparentOnDelete(ids, objects)]));
   useBoard.setState({ selectedIds: [], editingId: null });
 }
 
@@ -511,13 +615,14 @@ export function setStickyWidth(ids: string[], w: number) {
 }
 
 /** まとめて色を変える（同じ種類のものを選んでいるとき） */
-export function setColors(ids: string[], color: StickyColor | SectionColor | TextColor) {
+export function setColors(ids: string[], color: StickyColor | SectionColor | TextColor | ShapeColor) {
   const objects = getObjects();
   const changes: UndoChange[] = [];
   for (const id of ids) {
     const obj = objects[id];
     if (!obj || obj.type === 'stamp' || obj.type === 'image' || obj.type === 'connector' || obj.color === color) continue;
     if (obj.type === 'sticky') useNextSticky.setState({ color: color as StickyColor });
+    if (obj.type === 'shape') useNextShape.setState({ color: color as ShapeColor });
     changes.push({ id, before: { color: obj.color }, after: { color } });
   }
   commitChanges(changes);
@@ -582,8 +687,10 @@ export async function pasteClip(items: ClipItem[], x: number, y: number) {
   for (const p of created) create(p.id, p.data);
   if (created.length) {
     recordUndo(created.map((p) => ({ id: p.id, before: { deleted: true }, after: { deleted: false } })));
-    // 付け先と一緒に動くスタンプは選ばない（範囲選択と同じ）
-    useBoard.setState({ selectedIds: created.filter((p) => !targetOf(p)).map((p) => p.id), editingId: null });
+    // 付箋に付いたスタンプは選ばない（範囲選択と同じ）
+    const objects = getObjects();
+    const ids = new Set(created.map((p) => p.id));
+    useBoard.setState({ selectedIds: created.filter((p) => !(objects[p.id] && ridesWithSticky(objects[p.id], objects, ids))).map((p) => p.id), editingId: null });
     for (const p of created) if (p.data.type === 'text') syncTextSize(p.id);
   }
   if (imageFailed) toast(t('clip.imageFailed'));
@@ -616,4 +723,101 @@ export function duplicateSelection(dx: number, dy: number): Map<string, string> 
 /** ⌘D・操作パネルの「複製」：少し右下にずらして複製する */
 export function duplicateInPlace() {
   duplicateSelection(PASTE_CASCADE, PASTE_CASCADE);
+}
+
+/**
+ * 動かしたスタンプを、中心の位置にある付箋・セクション（なければボード）に付け直す変更。
+ * 表示が反映待ちの間にずれないよう、手元の表示も新しい値にしておく。
+ */
+export function stampRetarget(stamp: StampObject, objects: Record<string, BoardObject>): UndoChange[] {
+  const pos = stampPosition(stamp, objects);
+  if (!pos) return [];
+  const list = Object.values(objects);
+  const target = findStampTarget(
+    pos.x + STAMP_SIZE / 2,
+    pos.y + STAMP_SIZE / 2,
+    list.filter((o): o is StickyObject => o.type === 'sticky'),
+    list.filter((o): o is SectionObject => o.type === 'section'),
+  );
+  const after: ObjectPatch = {
+    x: Math.round(pos.x - (target?.x ?? 0)),
+    y: Math.round(pos.y - (target?.y ?? 0)),
+    targetId: target?.id ?? null,
+  };
+  setOverride(stamp.id, after);
+  return [{ id: stamp.id, before: { targetId: stamp.targetId }, after }];
+}
+
+/** 矢印キーを押し続けている間は手元にだけ反映し、少し止まるか離したら1回の操作として書き込む */
+const NUDGE_IDLE_MS = 400;
+
+let nudging: {
+  selected: string[];
+  ids: string[];
+  start: Record<string, { x: number; y: number }>;
+  dx: number;
+  dy: number;
+  timer: number;
+} | null = null;
+
+/**
+ * 選んでいるものを矢印キーで (dx, dy) 動かす。動かし方はドラッグと同じ（セクションの中身も一緒に動き、
+ * 付け先と一緒に動くスタンプと矢印は別に動かさない）。動かすものがなければ false。
+ */
+export function nudgeSelection(dx: number, dy: number): boolean {
+  const { selectedIds } = useBoard.getState();
+  // 途中で選び直したら、それまでの分を書き込んでから選んだものを動かす
+  if (nudging && nudging.selected.join() !== selectedIds.join()) finishNudge();
+  if (!nudging) {
+    const objs = getObjects();
+    const moving = withDescendants(selectedIds.filter((id) => objs[id]), objs);
+    for (const id of [...moving]) {
+      const o = objs[id];
+      if (o.type === 'connector' || (o.type === 'stamp' && o.targetId && moving.has(o.targetId))) moving.delete(id);
+    }
+    if (moving.size === 0) return false;
+    const ids = [...moving];
+    nudging = {
+      selected: selectedIds,
+      ids,
+      start: Object.fromEntries(ids.map((id) => [id, { x: objs[id].x, y: objs[id].y }])),
+      dx: 0,
+      dy: 0,
+      timer: 0,
+    };
+  }
+  const n = nudging;
+  n.dx += dx;
+  n.dy += dy;
+  for (const id of n.ids) setOverride(id, { x: n.start[id].x + n.dx, y: n.start[id].y + n.dy });
+  // キーを離したことが届かない場合（⌘ を押したまま離したときなど）に備えて、止まったら書き込む
+  window.clearTimeout(n.timer);
+  n.timer = window.setTimeout(finishNudge, NUDGE_IDLE_MS);
+  return true;
+}
+
+/** 矢印キーで動かした分を書き込み、所属するセクションとスタンプの付け先を決め直す。動かしていなければ何もしない。 */
+export function finishNudge() {
+  const n = nudging;
+  nudging = null;
+  if (!n) return;
+  window.clearTimeout(n.timer);
+  if (n.dx === 0 && n.dy === 0) return clearOverrides(n.ids);
+  const objs = getObjects();
+  const moved = n.ids.map((id) => objs[id]).filter((o) => o !== undefined);
+  const retargets = moved.flatMap((o) => (o.type === 'stamp' ? stampRetarget(o, objs) : []));
+  const sectionMoved = moved.some((o) => o.type === 'section');
+  const membership = sectionMoved ? membershipChanges(objs) : membershipChanges(objs, moved.filter(isMember).map((o) => o.id));
+  // セクションを動かしたら、動かしていないスタンプの付け先も決め直す（ドラッグと同じ）
+  const stamps = sectionMoved ? stampChanges(objs, n.ids) : [];
+  commitChanges(
+    mergeChanges([
+      ...moved.map((o) => ({ id: o.id, before: { ...n.start[o.id] }, after: { x: o.x, y: o.y } })),
+      ...retargets,
+      ...membership,
+      ...stamps,
+    ]),
+  );
+  // 途中で消えたものの手元の変更も残さない（元に戻したときにずれて見えないように）
+  settleOverrides(n.ids);
 }

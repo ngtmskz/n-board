@@ -1,0 +1,15 @@
+# pnpm の設定ファイル（workspace としては単一パッケージ）
+# npm のサプライチェーン攻撃対策
+
+# 公開から 3 日（4320 分）未満の版は install しない。
+# 乗っ取られたパッケージの悪性バージョンは、多くが公開から数日以内に見つかって取り下げられるため。
+# 値を明示すると、条件を満たす版がないときは古い版に逃げずに install が失敗する（minimumReleaseAgeStrict）。
+# Dependabot の cooldown（.github/dependabot.yml）も 3 日に揃えている。
+minimumReleaseAge: 4320
+
+# 依存パッケージの install スクリプトは許可制。どれも許可しなくても動くことを確認済み。
+# 新しい依存で "Ignored build scripts" と出たら、必要なものだけ true にする（pnpm approve-builds）。
+allowBuilds:
+  '@firebase/util': false
+  protobufjs: false
+  re2: false

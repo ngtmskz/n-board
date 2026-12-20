@@ -1,0 +1,115 @@
+# PR ごとに、依存の install・型チェック・テスト・ビルドを確かめる。
+# job 名: check / verify-actions-pinned（ブランチ保護で必須にする場合はこの名前を使う）。
+# paths フィルタは付けない（付けると対象外のファイルだけ触った PR でチェックが報告されず、マージできなくなる）。
+#
+# uses: に書く Action はタグではなくコミットの SHA で固定する。
+# 更新は Dependabot（.github/dependabot.yml の github-actions）が PR を作る。
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# 同じ PR に続けて push したら、古い実行は止める。
+# main への push は止めない（続けてマージしたとき、どのコミットで壊れたか追えるよう全部走らせる）
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # 必須チェックなので、固まったときに PR を長く止めないよう上限を切る
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # pnpm の版は package.json の packageManager から読む
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # Node の版は .tool-versions から読む
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+          cache: pnpm
+
+      # Firestore エミュレーター用
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # pnpm-lock.yaml のとおりに入れる（版を勝手に上げない）。
+      # cooldown（minimumReleaseAge）と install スクリプトの許可制は pnpm-workspace.yaml の設定がここでも効く
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 本番と同じ pnpm build（型チェック → ライセンス一覧 → vite build --mode production）を通す。
+      # 型エラーで早く落ちるよう、時間のかかるテストより先に実行する。
+      # .env.production はリポジトリに無いので、.env.production.example と同じ項目をダミー値で渡す
+      # （VITE_* は環境変数が .env より優先される）。
+      - name: Build
+        run: pnpm build
+        env:
+          VITE_FIREBASE_API_KEY: ci-dummy-api-key
+          VITE_FIREBASE_AUTH_DOMAIN: ci-dummy.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: ci-dummy
+          VITE_FIREBASE_APP_ID: ci-dummy-app-id
+          VITE_USE_EMULATORS: 'false'
+          VITE_ALLOWED_DOMAINS: example.com
+
+      # エミュレーターが firebase.json の firestore.rules / storage.rules を読むので、先に生成する
+      # （開発用の .env.development の許可ドメインを使う）
+      - name: Generate rules
+        run: pnpm rules:build
+
+      # Firestore エミュレーターの jar を毎回ダウンロードしないようキャッシュする。
+      # jar の版は firebase-tools の版で決まるので、それをキーにする
+      - name: Get firebase-tools version
+        id: firebase-tools
+        run: echo "version=$(node -p "require('firebase-tools/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/firebase/emulators
+          key: firebase-emulators-${{ runner.os }}-${{ steps.firebase-tools.outputs.version }}
+
+      # Firestore エミュレーター上でルールのテストと、ほかの単体テストを実行する
+      - name: Test
+        run: pnpm test:rules
+
+  # uses: がすべてコミットの SHA で固定されているかを確かめる（タグ指定の混入を防ぐ）
+  verify-actions-pinned:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for unpinned actions
+        run: |
+          # YAML の uses: 行だけを対象にする。ローカルアクション (./) と docker:// は除く。
+          # uses: の値は引用符で囲んでもよい（'owner/action@<sha>' や "owner/action@<sha>"）
+          unpinned=$(
+            grep -rnE '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]+' .github/ \
+            | grep -v 'uses:[[:space:]]*\./' \
+            | grep -v 'uses:[[:space:]]*docker://' \
+            | grep -E 'uses:.*@' \
+            | grep -vE 'uses:[[:space:]]*['"'"'"]?[^[:space:]'"'"'"]+@[0-9a-f]{40}['"'"'"]?([[:space:]]|$)' \
+            || true
+          )
+          if [ -n "$unpinned" ]; then
+            echo "::error::コミットの SHA で固定されていない Action があります:"
+            echo "$unpinned"
+            echo "uses: owner/action@<40 桁の SHA> # vX.Y.Z の形にしてください。"
+            exit 1
+          fi
+          echo "All actions are SHA-pinned."

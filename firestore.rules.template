@@ -137,14 +137,16 @@ service cloud.firestore {
           && (d.parentId == null || isShortString(d.parentId, 40));
       }
 
+      // parentId（親のセクション。入れ子）は後から追加した項目なので、ない古いセクションも認める（ボードに直接）
       function validSection(d) {
-        return d.keys().hasOnly(['type', 'x', 'y', 'z', 'w', 'h', 'title', 'color',
+        return d.keys().hasOnly(['type', 'x', 'y', 'z', 'w', 'h', 'title', 'color', 'parentId',
                                  'createdBy', 'createdAt', 'updatedBy', 'updatedAt', 'deleted', 'locked'])
           && d.keys().hasAll(['type', 'x', 'y', 'z', 'w', 'h', 'title', 'color',
                               'createdBy', 'createdAt', 'updatedBy', 'updatedAt', 'deleted', 'locked'])
           && validCommon(d) && validSize(d)
           && isShortString(d.title, 100)
-          && d.color in ['gray', 'blue', 'green', 'yellow', 'pink', 'purple'];
+          && d.color in ['gray', 'blue', 'green', 'yellow', 'pink', 'purple']
+          && (!('parentId' in d) || d.parentId == null || (isShortString(d.parentId, 40) && d.parentId.size() > 0));
       }
 
       function validStamp(d) {
@@ -188,10 +190,12 @@ service cloud.firestore {
           && (d.parentId == null || isShortString(d.parentId, 40));
       }
 
-      // 矢印。つなぐ2つの ID と、添えるテキスト・両向きかだけを持つ（位置は両端から決まるので x, y は 0 のまま）。
-      // bothEnds は後から追加した項目なので、ない矢印も認める（片向き）。
+      // 矢印。つなぐ2つの ID と、添えるテキスト・両向きか・線の形・つなぐ辺だけを持つ（位置は両端から決まるので x, y は 0 のまま）。
+      // bothEnds・lineStyle・fromSide・toSide は後から追加した項目なので、ない矢印も認める（片向き・直線・辺は自動）。
+      // つなぐ辺は null（自動に戻した）も認める。
       function validConnector(d) {
-        return d.keys().hasOnly(['type', 'x', 'y', 'z', 'fromId', 'toId', 'label', 'bothEnds',
+        return d.keys().hasOnly(['type', 'x', 'y', 'z', 'fromId', 'toId', 'label', 'bothEnds', 'lineStyle',
+                                 'fromSide', 'toSide',
                                  'createdBy', 'createdAt', 'updatedBy', 'updatedAt', 'deleted', 'locked'])
           && d.keys().hasAll(['type', 'x', 'y', 'z', 'fromId', 'toId', 'label',
                               'createdBy', 'createdAt', 'updatedBy', 'updatedAt', 'deleted', 'locked'])
@@ -200,17 +204,41 @@ service cloud.firestore {
           && isShortString(d.toId, 40) && d.toId.size() > 0
           && d.fromId != d.toId
           && isShortString(d.label, 50)
-          && (!('bothEnds' in d) || d.bothEnds is bool);
+          && (!('bothEnds' in d) || d.bothEnds is bool)
+          && (!('lineStyle' in d) || d.lineStyle in ['straight', 'elbow'])
+          && (!('fromSide' in d) || d.fromSide == null || d.fromSide in ['top', 'right', 'bottom', 'left'])
+          && (!('toSide' in d) || d.toSide == null || d.toSide in ['top', 'right', 'bottom', 'left']);
       }
 
-      // 将来の種類（shape, path, timer など）はここに追加する
+      // 図形（四角・角丸・ひし形・丸）。中に文字を書ける。大きさは自由に変えられる。
+      function validShape(d) {
+        return d.keys().hasOnly(['type', 'x', 'y', 'z', 'w', 'h', 'shape', 'text', 'color', 'parentId',
+                                 'createdBy', 'createdAt', 'updatedBy', 'updatedAt', 'deleted', 'locked'])
+          && d.keys().hasAll(['type', 'x', 'y', 'z', 'w', 'h', 'shape', 'text', 'color', 'parentId',
+                              'createdBy', 'createdAt', 'updatedBy', 'updatedAt', 'deleted', 'locked'])
+          && validCommon(d)
+          && d.w is number && d.w >= 40 && d.w <= 5000
+          && d.h is number && d.h >= 40 && d.h <= 5000
+          && d.shape in ['rect', 'rounded', 'diamond', 'ellipse']
+          && isShortString(d.text, 2000)
+          && d.color in ['white', 'yellow', 'orange', 'pink', 'purple', 'blue', 'green', 'gray']
+          && (d.parentId == null || isShortString(d.parentId, 40));
+      }
+
+      // 将来の種類（path, timer など）はここに追加する
       function validObject(d) {
         return (d.type == 'sticky' && validSticky(d))
           || (d.type == 'section' && validSection(d))
           || (d.type == 'stamp' && validStamp(d))
           || (d.type == 'text' && validText(d))
           || (d.type == 'image' && validImage(d))
-          || (d.type == 'connector' && validConnector(d));
+          || (d.type == 'connector' && validConnector(d))
+          || (d.type == 'shape' && validShape(d));
+      }
+
+      // 自分自身を親にはできない（それより深い循環は画面側で防ぐ）
+      function notOwnParent(d, objectId) {
+        return !('parentId' in d) || d.parentId != objectId;
       }
 
       match /objects/{objectId} {
@@ -220,6 +248,7 @@ service cloud.firestore {
         allow create: if isEmployee() && boardAccessible(boardId)
           && objectId.matches('[A-Za-z0-9]{20,40}')
           && validObject(request.resource.data)
+          && notOwnParent(request.resource.data, objectId)
           && request.resource.data.createdBy.uid == request.auth.uid
           && request.resource.data.createdAt == request.time
           && request.resource.data.deleted == false;
@@ -229,7 +258,8 @@ service cloud.firestore {
         allow update: if isEmployee() && boardAccessible(boardId)
           && unchanged(['type', 'createdBy', 'createdAt'])
           && (request.resource.data.type != 'image' || unchanged(['src']))
-          && validObject(request.resource.data);
+          && validObject(request.resource.data)
+          && notOwnParent(request.resource.data, objectId);
 
         // 物理削除はボード削除時の後片付け用。ボード作成者のみ。
         allow delete: if isEmployee() && isBoardOwner(boardId);

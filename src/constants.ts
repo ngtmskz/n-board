@@ -1,4 +1,4 @@
-import type { SectionColor, StampKind, StickyColor, TextColor, TextSize } from './types';
+import type { SectionColor, ShapeColor, ShapeKind, StampKind, StickyColor, TextColor, TextSize } from './types';
 
 /** ドラッグ中に Firestore へ位置を書き込む間隔（ミリ秒）。手を離した時点の位置は必ず書き込む。 */
 export const DRAG_WRITE_INTERVAL_MS = 250;
@@ -28,6 +28,33 @@ export const STICKY_COLORS: Record<StickyColor, string> = {
   green: '#c8efc1',
   gray: '#e4e4e4',
 };
+
+/** 図形の塗りと線の色。線は塗りより少し濃くして、白い背景や付箋の上でも形がわかるようにする。 */
+export const SHAPE_COLORS: Record<ShapeColor, { fill: string; stroke: string }> = {
+  white: { fill: '#ffffff', stroke: '#9a9aa3' },
+  yellow: { fill: '#fff2a8', stroke: '#d9b93a' },
+  orange: { fill: '#ffd3a1', stroke: '#e0954a' },
+  pink: { fill: '#ffc7d9', stroke: '#de7aa0' },
+  purple: { fill: '#dcc9ff', stroke: '#9b7be0' },
+  blue: { fill: '#c3e2ff', stroke: '#5c9be0' },
+  green: { fill: '#c8efc1', stroke: '#5fae5a' },
+  gray: { fill: '#e4e4e4', stroke: '#9a9aa3' },
+};
+
+/** 図形を置いたときの大きさ（形ごと）と、小さくできる限度。丸は角丸と見分けやすいよう正円で置く */
+export const SHAPE_DEFAULT_SIZE: Record<ShapeKind, { w: number; h: number }> = {
+  rect: { w: 160, h: 96 },
+  rounded: { w: 160, h: 80 },
+  diamond: { w: 160, h: 120 },
+  ellipse: { w: 120, h: 120 },
+};
+export const SHAPE_MIN = 40;
+
+/**
+ * 付箋以外の大きさの上限（セクション・図形・画像・テキストの幅）。Firestore のルール（validSize など）と同じ値にする。
+ * 大きさを変えている途中でこれより大きくならないよう止める（超えるとルールで保存できず、離したときに元に戻ってしまう）。
+ */
+export const OBJECT_MAX_SIZE = 5000;
 
 export const SECTION_COLORS: Record<SectionColor, { bg: string; border: string }> = {
   gray: { bg: 'rgba(120,120,130,0.08)', border: '#9a9aa3' },

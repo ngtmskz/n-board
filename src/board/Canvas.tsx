@@ -1,34 +1,48 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { DRAG_WRITE_INTERVAL_MS, STAMP_SIZE, TEXT_MIN_WIDTH, ZOOM_MAX, ZOOM_MIN } from '../constants';
+import { DRAG_WRITE_INTERVAL_MS, OBJECT_MAX_SIZE, SHAPE_MIN, STAMP_SIZE, TEXT_MIN_WIDTH, ZOOM_MAX, ZOOM_MIN } from '../constants';
 import type { PatchOp } from '../data/objects';
 import { toast } from '../components/Toast';
 import { t } from '../i18n';
 import { isTyping } from '../lib/isTyping';
-import type { BoardObject, BoxObject, ConnectorObject, ImageObject, ObjectPatch, SectionObject, StampObject, StickyObject, TextObject } from '../types';
+import type { BoardObject, BoxObject, ConnectorObject, ImageObject, ObjectPatch, SectionObject, ShapeObject, StampObject, StickyObject, TextObject } from '../types';
 import {
   addSection,
   addStamp,
   addSticky,
+  addShape,
   addText,
   commitChanges,
   copySelection,
   defaultSectionRect,
   duplicateSelection,
-  isMember,
-  membershipChanges,
   mergeChanges,
+  stampRetarget,
   stampTargetStickyId,
   syncTextSize,
   usePendingImages,
   writePositions,
 } from './actions';
 import { AddNextButtons, SelectionMarquee, SnapGuide } from './ArrangeAids';
-import { ImageBox, PendingImageBox, Section, Stamp, Sticky, TextBox } from './BoardObjects';
+import { ImageBox, PendingImageBox, Section, ShapeBox, Stamp, Sticky, TextBox } from './BoardObjects';
 import { CommentPanel } from './CommentPanel';
-import { beginConnect, cancelPendingConnect, finishPendingConnect, isConnectPending } from './connectDrag';
+import { beginConnect, cancelPendingConnect, findSide, finishPendingConnect, isConnectPending } from './connectDrag';
 import { ConnectorHint, ConnectorLayer, ConnectPreview } from './Connectors';
 import { confirmAndDelete } from './comments';
-import { boxAt, contains, findStampTarget, isBox, marqueeHits, overlaps, stampPosition, type Rect } from './geometry';
+import {
+  boxAt,
+  contains,
+  isBox,
+  isMember,
+  marqueeHits,
+  membershipChanges,
+  overlaps,
+  sectionsInPaintOrder,
+  stampChanges,
+  stampPosition,
+  withDescendants,
+  withoutRidingStamps,
+  type Rect,
+} from './geometry';
 import { imageFiles, insertImageFiles, pasteFromClipboard, setPastePointer } from './insert';
 import { StampOutlineFilter } from './StampEmoji';
 import { markSpacePanUsed } from './panHint';
@@ -64,7 +78,7 @@ type Drag =
       /** 複製を作ったか（置いた位置は元に戻すに記録しない。作ったことだけを記録する） */
       duplicated: boolean;
     }
-  /** セクションは幅と高さ、テキストは幅だけ、画像は縦横の比率を保って変える */
+  /** セクション・図形は幅と高さ、テキストは幅だけ、画像は縦横の比率を保って変える */
   | {
       kind: 'resize';
       id: string;
@@ -75,6 +89,8 @@ type Drag =
       ratio: number | null;
       /** テキストが文字に合わせて伸びる状態だったか（幅を変えると「幅を決めた」状態になる） */
       startAuto: boolean;
+      /** 図形（幅と高さを自由に変える） */
+      shape: boolean;
       startW: number;
       startH: number;
       startX: number;
@@ -94,6 +110,15 @@ type Drag =
     };
 
 const MIN_SECTION = 120;
+
+const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
+/** (sx, sy) から (px, py) まで描いた範囲。幅・高さが上限を超えないよう、描き始めた点の側を残して抑える */
+function drawnRect(sx: number, sy: number, px: number, py: number): Rect {
+  const ex = sx + clamp(px - sx, -OBJECT_MAX_SIZE, OBJECT_MAX_SIZE);
+  const ey = sy + clamp(py - sy, -OBJECT_MAX_SIZE, OBJECT_MAX_SIZE);
+  return rectBetween(sx, sy, ex, ey);
+}
 /** 画像を小さくできる限度（短い辺） */
 const MIN_IMAGE = 20;
 const DRAG_THRESHOLD_PX = 3;
@@ -122,8 +147,19 @@ const SECTION_LABEL_HEIGHT = 36;
 /** ボード上のすべてが画面に収まるように表示する。小さいものを必要以上に拡大はしない。 */
 export function fitToContent() {
   const objects = getObjects();
+  fitRects(Object.values(objects), objects);
+}
+
+/** 選んでいるものが画面に収まるように表示する（⇧2）。選んでいなければ何もしない。 */
+export function fitToSelection() {
+  const objects = getObjects();
+  const selected = useBoard.getState().selectedIds.map((id) => objects[id]).filter((o) => o !== undefined);
+  fitRects(selected, objects);
+}
+
+function fitRects(list: BoardObject[], objects: Record<string, BoardObject>) {
   const rects: Rect[] = [];
-  for (const o of Object.values(objects)) {
+  for (const o of list) {
     if (o.type === 'stamp') {
       const p = stampPosition(o, objects);
       if (p) rects.push({ x: p.x, y: p.y, w: STAMP_SIZE, h: STAMP_SIZE });
@@ -148,29 +184,6 @@ export function fitToContent() {
       offsetY: FIT_MARGIN.top + (areaH - (maxY - minY) * zoom) / 2 - minY * zoom,
     },
   });
-}
-
-/**
- * 動かしたスタンプを、中心の位置にある付箋・セクション（なければボード）に付け直す変更。
- * 表示が反映待ちの間にずれないよう、手元の表示も新しい値にしておく。
- */
-function stampRetarget(stamp: StampObject, objects: Record<string, BoardObject>): UndoChange[] {
-  const pos = stampPosition(stamp, objects);
-  if (!pos) return [];
-  const list = Object.values(objects);
-  const target = findStampTarget(
-    pos.x + STAMP_SIZE / 2,
-    pos.y + STAMP_SIZE / 2,
-    list.filter((o): o is StickyObject => o.type === 'sticky'),
-    list.filter((o): o is SectionObject => o.type === 'section'),
-  );
-  const after: ObjectPatch = {
-    x: Math.round(pos.x - (target?.x ?? 0)),
-    y: Math.round(pos.y - (target?.y ?? 0)),
-    targetId: target?.id ?? null,
-  };
-  setOverride(stamp.id, after);
-  return [{ id: stamp.id, before: { targetId: stamp.targetId }, after }];
 }
 
 /** その位置にある一番手前の付箋（なければ null）。コメントのツールで使う。 */
@@ -203,13 +216,15 @@ export function Canvas() {
     [server, created, settling, overrides],
   );
   const pendingImages = usePendingImages((s) => s.list);
-  // 表示の順番：セクション（奥）→ 画像 → 付箋・テキスト → スタンプ（手前）。同じ層の中は z の順。
+  // 表示の順番：セクション（奥。入れ子は親→子）→ 画像 → 付箋・テキスト・図形 → スタンプ（手前）。同じ層の中は z の順。
   const { sections, images, items, stamps, connectors } = useMemo(() => {
     const all = Object.values(objects).sort((a, b) => a.z - b.z);
     return {
-      sections: all.filter((o): o is SectionObject => o.type === 'section'),
+      sections: sectionsInPaintOrder(all.filter((o): o is SectionObject => o.type === 'section')),
       images: all.filter((o): o is ImageObject => o.type === 'image'),
-      items: all.filter((o): o is StickyObject | TextObject => o.type === 'sticky' || o.type === 'text'),
+      items: all.filter(
+        (o): o is StickyObject | TextObject | ShapeObject => o.type === 'sticky' || o.type === 'text' || o.type === 'shape',
+      ),
       stamps: all.filter((o): o is StampObject => o.type === 'stamp'),
       connectors: all.filter((o): o is ConnectorObject => o.type === 'connector'),
     };
@@ -226,7 +241,7 @@ export function Canvas() {
   useEffect(() => {
     if (tool.kind !== 'stamp' && tool.kind !== 'comment') usePreview.setState({ target: null });
     if (tool.kind !== 'connector') {
-      usePreview.setState({ hover: null });
+      usePreview.setState({ hover: null, hoverSide: null });
       cancelPendingConnect();
     }
   }, [tool.kind]);
@@ -407,7 +422,7 @@ export function Canvas() {
     }
     if (d.kind === 'draw') {
       const p = toCanvas(e.clientX, e.clientY);
-      usePreview.setState({ draft: rectBetween(d.startX, d.startY, p.x, p.y) });
+      usePreview.setState({ draft: drawnRect(d.startX, d.startY, p.x, p.y) });
       return;
     }
     if (d.kind === 'marquee') {
@@ -421,21 +436,35 @@ export function Canvas() {
     }
     if (d.kind === 'resize') {
       if (d.ratio !== null) {
-        // 画像は縦横の比率を保つ。短い辺が限度より小さくならないようにする。
+        // 画像は縦横の比率を保つ。短い辺が限度より小さく、長い辺が上限より大きくならないようにする。
         const minW = d.ratio >= 1 ? MIN_IMAGE : MIN_IMAGE / d.ratio;
-        const w = Math.max(minW, d.startW + (e.clientX - d.startX) / zoom);
+        const maxW = d.ratio >= 1 ? OBJECT_MAX_SIZE / d.ratio : OBJECT_MAX_SIZE;
+        const w = clamp(d.startW + (e.clientX - d.startX) / zoom, minW, maxW);
         setOverride(d.id, { w: Math.round(w), h: Math.round(w * d.ratio) });
+        return;
+      }
+      if (d.shape) {
+        // 図形は幅と高さを自由に変える。Shift を押している間は縦横の比率を保つ
+        let w = clamp(d.startW + (e.clientX - d.startX) / zoom, SHAPE_MIN, OBJECT_MAX_SIZE);
+        let h = clamp(d.startH + (e.clientY - d.startY) / zoom, SHAPE_MIN, OBJECT_MAX_SIZE);
+        if (e.shiftKey) {
+          // 比率を保ったまま、どちらの辺も上限を超えない倍率に抑える
+          const k = Math.min(Math.max(w / d.startW, h / d.startH), OBJECT_MAX_SIZE / Math.max(d.startW, d.startH));
+          w = clamp(d.startW * k, SHAPE_MIN, OBJECT_MAX_SIZE);
+          h = clamp(d.startH * k, SHAPE_MIN, OBJECT_MAX_SIZE);
+        }
+        setOverride(d.id, { w: Math.round(w), h: Math.round(h) });
         return;
       }
       if (d.widthOnly) {
         setOverride(d.id, {
-          w: Math.round(Math.max(TEXT_MIN_WIDTH, d.startW + (e.clientX - d.startX) / zoom)),
+          w: Math.round(clamp(d.startW + (e.clientX - d.startX) / zoom, TEXT_MIN_WIDTH, OBJECT_MAX_SIZE)),
           autoWidth: false,
         });
         return;
       }
-      const w = d.axis === 'y' ? d.startW : Math.max(MIN_SECTION, d.startW + (e.clientX - d.startX) / zoom);
-      const h = d.axis === 'x' ? d.startH : Math.max(MIN_SECTION, d.startH + (e.clientY - d.startY) / zoom);
+      const w = d.axis === 'y' ? d.startW : clamp(d.startW + (e.clientX - d.startX) / zoom, MIN_SECTION, OBJECT_MAX_SIZE);
+      const h = d.axis === 'x' ? d.startH : clamp(d.startH + (e.clientY - d.startY) / zoom, MIN_SECTION, OBJECT_MAX_SIZE);
       setOverride(d.id, { w: Math.round(w), h: Math.round(h) });
       return;
     }
@@ -463,9 +492,9 @@ export function Canvas() {
       if (id === d.primaryId && d.newZ !== null) patch.z = d.newZ;
       setOverride(id, patch);
     }
-    // スタンプを動かしている間は、置いたときに付く先の付箋を光らせる
+    // スタンプを動かしている間は、置いたときに付く先の付箋を光らせる（付け先と一緒に動くスタンプは付け直さないので光らせない）
     const moving = getObjects()[d.primaryId];
-    if (moving?.type === 'stamp') {
+    if (moving?.type === 'stamp' && d.ids.includes(d.primaryId)) {
       const pos = stampPosition(moving, getObjects());
       usePreview.setState({
         target: pos ? stampTargetStickyId(pos.x + STAMP_SIZE / 2, pos.y + STAMP_SIZE / 2) : null,
@@ -531,7 +560,7 @@ export function Canvas() {
       usePreview.setState({ draft: null });
       const dragged = Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY) >= DRAW_THRESHOLD_PX;
       const p = toCanvas(e.clientX, e.clientY);
-      const drawn = rectBetween(d.startX, d.startY, p.x, p.y);
+      const drawn = drawnRect(d.startX, d.startY, p.x, p.y);
       addSection(
         dragged
           ? { ...drawn, w: Math.max(MIN_SECTION, drawn.w), h: Math.max(MIN_SECTION, drawn.h) }
@@ -557,8 +586,9 @@ export function Canvas() {
         syncTextSize(d.id);
         return;
       }
-      if (s?.type === 'image') {
-        if (useBoard.getState().overrides[d.id]?.w === undefined) return clearOverrides([d.id]);
+      if (s?.type === 'image' || s?.type === 'shape') {
+        const o = useBoard.getState().overrides[d.id];
+        if (o?.w === undefined && o?.h === undefined) return clearOverrides([d.id]);
         // 大きさが変わると中心も動くので、所属するセクションを決め直す
         commitChanges(
           mergeChanges([
@@ -574,6 +604,7 @@ export function Canvas() {
         mergeChanges([
           { id: d.id, before: { w: d.startW, h: d.startH }, after: { w: s.w, h: s.h } },
           ...membershipChanges(objs),
+          ...stampChanges(objs),
         ]),
       );
       settleOverrides([d.id]);
@@ -598,17 +629,20 @@ export function Canvas() {
         }
         return { id, before, after };
       });
-    // 付箋を動かしたら所属セクションを、セクションを動かしたら範囲内の付箋を決め直す。
-    // スタンプは置いた位置にある付箋・セクション（なければボード）に付け直す。
+    // 付箋を動かしたら所属セクションを、セクションを動かしたら範囲内の付箋・スタンプを決め直す。
+    // 動かしたスタンプは置いた位置にある付箋・セクション（なければボード）に付け直す。
     const moved = d.ids.map((id) => objs[id]).filter((o) => o !== undefined);
     const retargets = moved.flatMap((o) => (o.type === 'stamp' ? stampRetarget(o, objs) : []));
     const memberIds = moved.filter(isMember).map((o) => o.id);
-    const membership = moved.some((o) => o.type === 'section')
+    const sectionMoved = moved.some((o) => o.type === 'section');
+    const membership = sectionMoved
       ? membershipChanges(objs)
       : memberIds.length > 0
         ? membershipChanges(objs, memberIds)
         : [];
-    commitChanges(mergeChanges([...changes, ...retargets, ...membership]), !d.duplicated);
+    // 複製のドロップは undo に記録しないので、既存のスタンプは付け直さない（undo でスタンプが消えないように）
+    const stamps = sectionMoved && !d.duplicated ? stampChanges(objs, d.ids) : [];
+    commitChanges(mergeChanges([...changes, ...retargets, ...membership, ...stamps]), !d.duplicated);
     settleOverrides(d.ids);
   };
 
@@ -657,11 +691,8 @@ export function Canvas() {
     selected = selected.filter((i) => objs[i]);
     useBoard.setState({ selectedIds: selected, editingId: null });
 
-    // セクションを動かすときは中の付箋も一緒に動かす。付け先と一緒に動くスタンプは別に動かさない。
-    const moving = new Set(selected);
-    for (const o of Object.values(objs)) {
-      if (isMember(o) && o.parentId && moving.has(o.parentId)) moving.add(o.id);
-    }
+    // セクションを動かすときは中のもの（入れ子のセクションとその中身も）一緒に動かす。付け先と一緒に動くスタンプは別に動かさない。
+    const moving = withDescendants(selected, objs);
     for (const i of [...moving]) {
       const o = objs[i];
       if (o.type === 'stamp' && o.targetId && moving.has(o.targetId)) moving.delete(i);
@@ -671,8 +702,8 @@ export function Canvas() {
     const ids = [...moving];
     const start: Record<string, { x: number; y: number }> = {};
     for (const i of ids) start[i] = { x: objs[i].x, y: objs[i].y };
-    // 付箋とテキストは同じ層に重なるので、まとめて一番手前を求める（画像は画像だけの層）
-    const layer = (o: BoardObject) => (o.type === 'sticky' || o.type === 'text' ? 'item' : o.type);
+    // 付箋・テキスト・図形は同じ層に重なるので、まとめて一番手前を求める（画像は画像だけの層）
+    const layer = (o: BoardObject) => (o.type === 'sticky' || o.type === 'text' || o.type === 'shape' ? 'item' : o.type);
     const sameLayer = (o: BoardObject) => layer(o) === layer(obj);
     const topZ = Math.max(0, ...Object.values(objs).filter(sameLayer).map((o) => o.z));
 
@@ -728,7 +759,7 @@ export function Canvas() {
     if (e.button !== 0) return;
     e.stopPropagation();
     const obj = getObjects()[id];
-    if (!obj || (obj.type !== 'section' && obj.type !== 'text' && obj.type !== 'image')) return;
+    if (!obj || (obj.type !== 'section' && obj.type !== 'text' && obj.type !== 'image' && obj.type !== 'shape')) return;
     // 文字に合わせて伸びているテキストは、保存されている幅ではなく表示中の幅から始める
     const shown = document.querySelector<HTMLElement>(`[data-id="${id}"]`)?.offsetWidth;
     const startAuto = obj.type === 'text' && !!obj.autoWidth;
@@ -739,6 +770,7 @@ export function Canvas() {
       axis: obj.type === 'section' ? axis : null,
       ratio: obj.type === 'image' ? obj.h / obj.w : null,
       startAuto,
+      shape: obj.type === 'shape',
       startW: startAuto && shown ? Math.round(shown) : obj.w,
       startH: obj.h,
       startX: e.clientX,
@@ -784,10 +816,12 @@ export function Canvas() {
         finishPendingConnect(p);
         return;
       }
-      const from = boxAt(p.x, p.y, getObjects());
-      if (!from) return;
-      usePreview.setState({ hover: null });
-      beginConnect(from.id, e, toCanvas, { clickToConnect: true });
+      // 辺の真ん中（吸着の点）を押すと、その辺から伸ばす
+      const snapped = findSide(p);
+      const fromId = snapped?.id ?? boxAt(p.x, p.y, getObjects())?.id;
+      if (!fromId) return;
+      usePreview.setState({ hover: null, hoverSide: null });
+      beginConnect(fromId, e, toCanvas, { clickToConnect: true, fromSide: snapped?.side ?? null });
       return;
     }
     if (tool.kind !== 'select') {
@@ -804,6 +838,9 @@ export function Canvas() {
       } else if (tool.kind === 'text') {
         useBoard.setState({ tool: { kind: 'select' } });
         addText(p.x, p.y);
+      } else if (tool.kind === 'shape') {
+        useBoard.setState({ tool: { kind: 'select' } });
+        addShape(p.x, p.y);
       } else if (tool.kind === 'section') {
         startDrag({ kind: 'draw', startX: p.x, startY: p.y, startClientX: e.clientX, startClientY: e.clientY });
       }
@@ -844,8 +881,9 @@ export function Canvas() {
   const selectedSet = new Set(selectedIds);
   const selected = selectedIds.map((id) => objects[id]).filter((o) => o !== undefined);
   const commentTarget = commentTargetId ? objects[commentTargetId] : undefined;
-  // 大きさの取っ手と「＋」は、1つだけ選んでいるときに出す
-  const single = selected.length === 1 ? selected[0] : null;
+  // 大きさの取っ手と「＋」は、1つだけ選んでいるときに出す（付け先と一緒に選ばれたスタンプは数えない）
+  const own = withoutRidingStamps(selected);
+  const single = own.length === 1 ? own[0] : null;
 
   return (
     <div
@@ -860,7 +898,10 @@ export function Canvas() {
         const point = toCanvas(e.clientX, e.clientY);
         if (tool.kind === 'connector') {
           // 押すと矢印を伸ばせるものに枠を出す（伸ばしている間は出さない）
-          if (!usePreview.getState().connect) usePreview.setState({ hover: boxAt(point.x, point.y, getObjects())?.id ?? null });
+          if (!usePreview.getState().connect) {
+            const snapped = findSide(point);
+            usePreview.setState({ hover: snapped?.id ?? boxAt(point.x, point.y, getObjects())?.id ?? null, hoverSide: snapped?.side ?? null });
+          }
           return;
         }
         // スタンプを押す前は付く先の付箋を、コメントのツールでは指している付箋を光らせる
@@ -874,7 +915,7 @@ export function Canvas() {
       }}
       onPointerLeave={() => {
         setPastePointer(null);
-        usePreview.setState({ point: null, target: null, hover: null });
+        usePreview.setState({ point: null, target: null, hover: null, hoverSide: null });
       }}
       onDoubleClick={onDoubleClick}
       // 画像のファイルをドロップしたら、その場所に貼る
@@ -930,9 +971,20 @@ export function Canvas() {
           selectedIds={selectedSet}
           editingId={editingId}
           onPointerDown={onObjectPointerDown}
+          toCanvas={toCanvas}
         />
         {items.map((s) =>
-          s.type === 'sticky' ? (
+          s.type === 'shape' ? (
+            <ShapeBox
+              key={s.id}
+              item={s}
+              selected={selectedSet.has(s.id)}
+              resizable={single?.id === s.id}
+              editing={s.id === editingId}
+              onPointerDown={onObjectPointerDown}
+              onResizeStart={onResizeStart}
+            />
+          ) : s.type === 'sticky' ? (
             <Sticky
               key={s.id}
               sticky={s}

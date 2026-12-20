@@ -5,23 +5,25 @@ import { currentUser } from '../auth';
 import { Avatar } from '../components/Avatar';
 import { toast } from '../components/Toast';
 import { Totals } from '../components/Totals';
-import { PRESENCE_TIMEOUT_MS, stampImageUrl, STAMPS, STICKY_COLORS, STICKY_SIZE, STICKY_WIDE_WIDTH } from '../constants';
+import { PRESENCE_TIMEOUT_MS, SHAPE_COLORS, stampImageUrl, STAMPS, STICKY_COLORS, STICKY_SIZE, STICKY_WIDE_WIDTH } from '../constants';
 import { deleteBoard, recordHistory, recordHistoryCounts, renameBoard, subscribeBoard } from '../data/boards';
 import { subscribeComments } from '../data/comments';
 import { subscribeObjects } from '../data/objects';
 import { joinBoard, subscribePresence } from '../data/presence';
 import { downloadUrl, exportFileName } from '../lib/download';
 import { buildBoardCsv, csvFileName, downloadCsv } from '../lib/exportCsv';
-import { buildBoardHtml, renderBoardSvg } from '../lib/exportHtml';
+import { buildBoardHtml, renderBoardSvg, sectionOutline } from '../lib/exportHtml';
 import { contentBounds, renderBoardPng, type Bounds } from '../lib/exportImage';
 import { currentLang, useT } from '../i18n';
 import { isImeComposing, isTyping } from '../lib/isTyping';
 import { preloadSounds } from '../lib/sound';
-import type { Board, Presence, StampKind } from '../types';
-import { duplicateInPlace, setActiveBoard, useNextSticky } from './actions';
+import { SHAPE_KINDS, type Board, type Presence, type ShapeColor, type ShapeKind, type StampKind } from '../types';
+import { duplicateInPlace, finishNudge, nudgeSelection, setActiveBoard, useNextShape, useNextSticky } from './actions';
+import { ShapeOutline } from './ShapeOutline';
 import { cancelPendingConnect } from './connectDrag';
 import { confirmAndDelete, setComments, useComments } from './comments';
-import { Canvas, fitToContent, zoomAt } from './Canvas';
+import { Canvas, fitToContent, fitToSelection, zoomAt } from './Canvas';
+import { ridesWithSticky, withoutRidingStamps } from './geometry';
 import { getObjects, resetBoardState, setServerObjects, useBoard, type Viewport } from './store';
 import { usePanHint } from './panHint';
 import { IMAGE_ACCEPT, insertImageFiles } from './insert';
@@ -160,19 +162,32 @@ export function BoardPage() {
 
   // キーボード操作
   useEffect(() => {
+    // Enter で編集を始めたら、そのキーを離すまでの繰り返しを入力欄に渡さない（改行が入らないように）
+    let holdingEnter = false;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter') return;
+      if (!e.repeat) holdingEnter = false;
+      else if (holdingEnter) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
     const onKey = (e: KeyboardEvent) => {
       if (isTyping(e.target)) return;
       const mod = e.metaKey || e.ctrlKey;
+      // 矢印キー以外を押したら、矢印キーで動かしていた分を先に書き込む（元に戻す・複製などがその位置から始まるように）
+      if (!(e.key in NUDGE) && !['Meta', 'Control', 'Shift', 'Alt'].includes(e.key)) finishNudge();
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
       } else if (mod && e.key.toLowerCase() === 'a') {
-        // ボード上のものを全部選ぶ（範囲選択で全部を囲んだときと同じ。付け先と一緒に動くスタンプは選ばない）
+        // ボード上のものを全部選ぶ（範囲選択で全部を囲んだときと同じ。付箋に付いたスタンプは選ばない）
         e.preventDefault();
         const objects = getObjects();
+        const all = new Set(Object.keys(objects));
         const ids = Object.values(objects)
-          .filter((o) => o.type !== 'stamp' || !o.targetId || !objects[o.targetId])
+          .filter((o) => !ridesWithSticky(o, objects, all))
           .map((o) => o.id);
         useBoard.setState({ selectedIds: ids, editingId: null, tool: { kind: 'select' } });
       } else if (mod && e.key.toLowerCase() === 'd') {
@@ -192,6 +207,44 @@ export function BoardPage() {
         // 矢印をクリックで伸ばしている途中なら、その矢印だけをやめる（ツールはそのまま）
         if (cancelPendingConnect()) return;
         useBoard.setState({ selectedIds: [], commentTargetId: null, tool: { kind: 'select' } });
+      } else if (e.key in NUDGE && !mod && !e.altKey) {
+        // 矢印キーで少しずつ動かす（Shift で 10px ずつ）。押し続けている間はまとめて1回の操作にする
+        const [x, y] = NUDGE[e.key];
+        const step = e.shiftKey ? 10 : 1;
+        if (nudgeSelection(x * step, y * step)) e.preventDefault();
+      } else if (e.key === 'Enter' && !mod && !e.repeat && !e.isComposing) {
+        // 1つだけ選んでいる付箋・テキスト・セクション名・矢印のラベルの編集を始める
+        const { selectedIds } = useBoard.getState();
+        // 付け先と一緒に選ばれたスタンプは数えない（キャンバスの1つ選択の扱いと同じ）
+        const objs = getObjects();
+        const own = withoutRidingStamps(selectedIds.map((id) => objs[id]).filter((o) => o !== undefined));
+        const obj = own.length === 1 ? own[0] : undefined;
+        if (obj && obj.type !== 'stamp' && obj.type !== 'image') {
+          e.preventDefault();
+          holdingEnter = true;
+          useBoard.setState({ editingId: obj.id, tool: { kind: 'select' } });
+        }
+      } else if (mod && !e.altKey && (['=', '+', ';', '^'].includes(e.key) || e.code === 'Equal')) {
+        // ブラウザの拡大・縮小ではなく、ボードを拡大・縮小する
+        e.preventDefault();
+        zoomAt(window.innerWidth / 2, window.innerHeight / 2, 1.2);
+      } else if (mod && !e.altKey && (e.key === '-' || e.code === 'Minus')) {
+        e.preventDefault();
+        zoomAt(window.innerWidth / 2, window.innerHeight / 2, 1 / 1.2);
+      } else if (e.shiftKey && !mod && !e.altKey && e.code === 'Digit0') {
+        zoomAt(window.innerWidth / 2, window.innerHeight / 2, 1 / useBoard.getState().viewport.zoom);
+      } else if (e.shiftKey && !mod && !e.altKey && e.code === 'Digit1') {
+        fitToContent();
+      } else if (e.shiftKey && !mod && !e.altKey && e.code === 'Digit2') {
+        fitToSelection();
+      } else if (!mod && !e.altKey && e.key.toLowerCase() === 's') {
+        useBoard.setState({ tool: { kind: e.shiftKey ? 'section' : 'sticky' } });
+      } else if (!mod && !e.altKey && (e.key.toLowerCase() === 'r' || e.key.toLowerCase() === 'o')) {
+        // 図形：R で四角、O で丸（次に置く形も覚える）
+        useNextShape.setState({ shape: e.key.toLowerCase() === 'r' ? 'rect' : 'ellipse' });
+        useBoard.setState({ tool: { kind: 'shape' } });
+      } else if (!mod && !e.altKey && e.key.toLowerCase() === 't') {
+        useBoard.setState({ tool: { kind: 'text' } });
       } else if (!mod && !e.altKey && e.key.toLowerCase() === 'h') {
         useBoard.setState({ tool: { kind: 'hand' } });
       } else if (!mod && !e.altKey && e.key.toLowerCase() === 'v') {
@@ -202,8 +255,25 @@ export function BoardPage() {
         useBoard.setState({ tool: { kind: 'comment' } });
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key in NUDGE) finishNudge();
+      if (e.key === 'Enter') holdingEnter = false;
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keyup', onKeyUp);
+    // キーを離す前に別のウィンドウへ移っても、動かした分は書き込む
+    window.addEventListener('blur', finishNudge);
+    // クリックやドラッグを始める前にも書き込む
+    window.addEventListener('pointerdown', finishNudge, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyCapture, true);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', finishNudge);
+      window.removeEventListener('pointerdown', finishNudge, true);
+      finishNudge();
+    };
   }, []);
 
   // 保存失敗の通知
@@ -284,7 +354,8 @@ export function BoardPage() {
     if (!target) return;
     try {
       const now = new Date();
-      const html = buildBoardHtml(board.title, await renderBoardSvg(target.world, target.bounds), now);
+      const outline = sectionOutline(Object.values(getObjects()), target.bounds);
+      const html = buildBoardHtml(board.title, await renderBoardSvg(target.world, target.bounds), now, outline);
       const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
       downloadUrl(exportFileName(board.title, now, 'html'), url);
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
@@ -608,6 +679,8 @@ function Toolbar() {
         </span>
         <span className="tool-label">{t('toolbar.section')}</span>
       </button>
+      {/* 図形と矢印はフロー図でセットで使うので隣に並べ、置いてからつなぐ順にする */}
+      <ShapePicker />
       <button
         className={tool.kind === 'connector' ? 'active' : ''}
         title={t('toolbar.connectorTitle')}
@@ -730,6 +803,79 @@ function StickyPicker() {
   );
 }
 
+/** ツールバーやパネルに出す図形のアイコンの大きさ（形ごとに、置いたときの縦横の比率に近づける） */
+const SHAPE_ICON_SIZE: Record<ShapeKind, { w: number; h: number }> = {
+  rect: { w: 20, h: 14 },
+  rounded: { w: 20, h: 12 },
+  diamond: { w: 20, h: 16 },
+  ellipse: { w: 18, h: 18 },
+};
+
+function ShapeIcon({ shape, color }: { shape: ShapeKind; color: ShapeColor }) {
+  const { w, h } = SHAPE_ICON_SIZE[shape];
+  const colors = SHAPE_COLORS[color];
+  // 白い図形は、アイコンでは線を濃くして形がわかるようにする
+  return (
+    <ShapeOutline
+      shape={shape}
+      w={w}
+      h={h}
+      fill={colors.fill}
+      stroke={color === 'white' ? 'currentColor' : colors.stroke}
+      strokeWidth={1.8}
+      className="shape-icon-svg"
+    />
+  );
+}
+
+/**
+ * 図形のボタン。押すと図形を置ける状態になり、置くまでの間は横に形（四角・角丸・ひし形・丸）を選ぶパネルを開く。
+ * 選んだ形は次に置く図形に使う。最初は四角。
+ */
+function ShapePicker() {
+  const t = useT();
+  const tool = useBoard((s) => s.tool);
+  const { shape, color } = useNextShape();
+  const placing = tool.kind === 'shape';
+  return (
+    <div className="stamp-picker">
+      <button
+        className={placing ? 'active' : ''}
+        title={t('toolbar.shapeTitle')}
+        aria-pressed={placing}
+        aria-expanded={placing}
+        onClick={() => useBoard.setState({ tool: placing ? { kind: 'select' } : { kind: 'shape' } })}
+      >
+        <span className="tool-icon">
+          <ShapeIcon shape={shape} color={color} />
+        </span>
+        <span className="tool-label">{t('toolbar.shape')}</span>
+      </button>
+      {placing && (
+        <div className="stamp-flyout" role="group" aria-label={t('toolbar.shapeKinds')}>
+          {SHAPE_KINDS.map((kind) => (
+            <button
+              key={kind}
+              className={shape === kind ? 'active' : ''}
+              title={t(`shapeKind.${kind}`)}
+              aria-label={t(`shapeKind.${kind}`)}
+              aria-pressed={shape === kind}
+              onClick={() => {
+                useNextShape.setState({ shape: kind });
+                useBoard.setState({ tool: { kind: 'shape' } });
+              }}
+            >
+              <span className="tool-icon">
+                <ShapeIcon shape={kind} color={color} />
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** 画像のボタン。ファイルを選ぶ画面を開き、選んだ画像を画面の真ん中に貼る。 */
 function ImageButton() {
   const t = useT();
@@ -822,6 +968,14 @@ function FaceIcon() {
   const user = currentUser();
   return <Avatar name={user.displayName || user.email || '?'} photoURL={user.photoURL} size={28} stamp />;
 }
+
+/** 矢印キーで動かす向き */
+const NUDGE: Record<string, [number, number]> = {
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+  ArrowUp: [0, -1],
+  ArrowDown: [0, 1],
+};
 
 function ZoomControls() {
   const t = useT();

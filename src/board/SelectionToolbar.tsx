@@ -1,19 +1,35 @@
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Copy, MessageSquare, MoveHorizontal, MoveRight, MoveVertical, Trash2, Type } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowRightLeft, ArrowUp, Copy, MessageSquare, MoveHorizontal, MoveRight, MoveVertical, Trash2, Type } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { SECTION_COLORS, STAMP_SIZE, STICKY_COLORS, STICKY_SIZE, STICKY_WIDE_WIDTH, TEXT_COLORS, TEXT_SIZES } from '../constants';
-import type { BoardObject, SectionColor, StickyColor, TextColor } from '../types';
-import { addConnector, duplicateInPlace, setColors, setConnectorDirection, setStickyWidth, setTextSize } from './actions';
+import { SECTION_COLORS, SHAPE_COLORS, STAMP_SIZE, STICKY_COLORS, STICKY_SIZE, STICKY_WIDE_WIDTH, TEXT_COLORS, TEXT_SIZES } from '../constants';
+import { CONNECTOR_LINE_STYLES, SHAPE_KINDS, type BoardObject, type SectionColor, type ShapeColor, type StickyColor, type TextColor } from '../types';
+import { addConnector, duplicateInPlace, setColors, setConnectorHead, setConnectorLineStyle, setShapeKind, setStickyWidth, setTextSize } from './actions';
 import { confirmAndDelete, useCommentCount } from './comments';
 import { useT } from '../i18n';
-import { connectorDirection, connectorLine, isBox, isConnectable, stampPosition, type ArrowDirection } from './geometry';
+import { connectorHeads, connectorRoute, isBox, isConnectable, routeMidpoint, stampPosition, withoutRidingStamps, type HeadDirection } from './geometry';
+import { ShapeOutline } from './ShapeOutline';
 import { useBoard } from './store';
 
-const DIRECTIONS: ArrowDirection[] = ['forward', 'backward', 'both'];
-/** 矢印の向きのボタンのアイコン。横に近い矢印は → ← ↔、縦に近い矢印は ↓ ↑ ↕ */
-const DIRECTION_ICONS = {
-  x: { forward: ArrowRight, backward: ArrowLeft, both: MoveHorizontal },
-  y: { forward: ArrowDown, backward: ArrowUp, both: MoveVertical },
-};
+/** 矢じりの向きのアイコン（画面で見た向き） */
+const HEAD_ICONS = { right: ArrowRight, down: ArrowDown, left: ArrowLeft, up: ArrowUp };
+/** 向きのボタンの並び順（押して向きが変わっても、ボタンの位置が入れ替わらないように） */
+const HEAD_ORDER: HeadDirection[] = ['right', 'down', 'left', 'up'];
+
+/** 線の形のアイコン。向きのボタンと見分けやすいよう、矢じりのない線にする */
+function StraightLineIcon() {
+  return (
+    <svg width={16} height={16} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" aria-hidden="true">
+      <path d="M3 13 L13 3" />
+    </svg>
+  );
+}
+function ElbowLineIcon() {
+  return (
+    <svg width={16} height={16} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.5 4 H9 Q12 4 12 7 V13.5" />
+    </svg>
+  );
+}
+const LINE_STYLE_ICONS = { straight: StraightLineIcon, elbow: ElbowLineIcon };
 
 /** 画面の端からパネルを離しておく幅 */
 const EDGE = 8;
@@ -26,8 +42,10 @@ function topLeft(o: BoardObject, all: Record<string, BoardObject>) {
   if (o.type === 'stamp') return stampPosition(o, all);
   if (o.type === 'connector') {
     // 矢印は線の真ん中の少し上に出す
-    const line = connectorLine(o, all);
-    return line ? { x: (line.x1 + line.x2) / 2, y: (line.y1 + line.y2) / 2 - 12 } : null;
+    const route = connectorRoute(o, all);
+    if (!route) return null;
+    const m = routeMidpoint(route);
+    return { x: m.x, y: m.y - 12 };
   }
   return { x: o.x, y: o.y - (o.type === 'section' ? 36 : 0) };
 }
@@ -41,9 +59,11 @@ export function SelectionToolbar({ selected, objects }: { selected: BoardObject[
   const v = useBoard((s) => s.viewport);
   const ref = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
-  const types = [...new Set(selected.map((o) => o.type))];
+  // 付け先と一緒に選ばれたスタンプは、種類・色・形の判定に含めない
+  const main = withoutRidingStamps(selected);
+  const types = [...new Set(main.map((o) => o.type))];
   const type = types.length === 1 ? types[0] : null;
-  const single = selected.length === 1 ? selected[0] : null;
+  const single = main.length === 1 ? main[0] : null;
   const commentCount = useCommentCount(single?.type === 'sticky' ? single.id : '');
   const commentOpen = useBoard((s) => single !== null && s.commentTargetId === single.id);
   useLayoutEffect(() => {
@@ -64,27 +84,39 @@ export function SelectionToolbar({ selected, objects }: { selected: BoardObject[
   const top = Math.max(size.h + gap + EDGE, rawTop);
   const ids = selected.map((o) => o.id);
   const currentColors = new Set(
-    selected.map((o) => (o.type === 'stamp' || o.type === 'image' || o.type === 'connector' ? null : o.color)),
+    main.map((o) => (o.type === 'stamp' || o.type === 'image' || o.type === 'connector' ? null : o.color)),
   );
   const currentColor = currentColors.size === 1 ? [...currentColors][0] : null;
   const onlyStamps = type === 'stamp';
-  // 矢印だけを選んでいるときは、向き（→ ← ↔）を選べる。アイコンの縦横は最初の矢印に合わせ、
-  // 選ばれた表示は全部が同じ向きのときだけ出す
+  // 矢印だけを選んでいるときは、矢じりの向きを選べる。ボタンは、最初の矢印の先の端・元の端の矢じりが向く向き
+  // （直線なら → と ← のように反対。曲がる線の L 字なら ↓ と ← のように縦横が違う）と、両向き。
+  // 選ばれた表示は、全部が同じ向きのときだけ出す
   const direction = (() => {
     if (type !== 'connector') return null;
-    const dirs = selected.flatMap((o) => {
+    const all = selected.flatMap((o) => {
       if (o.type !== 'connector') return [];
-      const line = connectorLine(o, objects);
-      return line ? [connectorDirection(o, line)] : [];
+      const route = connectorRoute(o, objects);
+      return route ? [{ heads: connectorHeads(route), both: !!o.bothEnds }] : [];
     });
-    if (dirs.length === 0) return null;
-    const currents = new Set(dirs.map((d) => d.direction));
-    return { axis: dirs[0].axis, current: currents.size === 1 ? dirs[0].direction : null };
+    if (all.length === 0) return null;
+    const currents = new Set(all.map((d) => (d.both ? 'both' : d.heads.to)));
+    const { to, from } = all[0].heads;
+    // 両端が同じ向きを向く通り道（コの字など）では、2つ目は「入れ替え」のボタンにする
+    const singles: { head: HeadDirection; swapOnly?: boolean }[] =
+      to === from ? [{ head: to }, { head: from, swapOnly: true }] : [{ head: to }, { head: from }].sort((a, b) => HEAD_ORDER.indexOf(a.head) - HEAD_ORDER.indexOf(b.head));
+    return {
+      singles,
+      bothIcon: to === 'right' || to === 'left' ? MoveHorizontal : MoveVertical,
+      current: currents.size === 1 ? [...currents][0] : null,
+    };
   })();
+  // 矢印の線の形。混ざっていれば、どちらのボタンも選ばれていない表示にする
+  const lineStyles = new Set(selected.map((o) => (o.type === 'connector' ? (o.lineStyle ?? 'straight') : null)));
+  const currentLineStyle = lineStyles.size === 1 ? [...lineStyles][0] : null;
   // 付箋などを2つだけ選んでいるときは、矢印でつなげる（先に選んだ方から）
-  const pair = selected.length === 2 && selected.every(isConnectable) ? selected : null;
+  const pair = main.length === 2 && main.every(isConnectable) ? main : null;
   // 付箋の形。正方形と横長が混ざっていれば、どちらのボタンも選ばれていない表示にする
-  const widths = new Set(selected.map((o) => (o.type === 'sticky' ? o.w : null)));
+  const widths = new Set(main.map((o) => (o.type === 'sticky' ? o.w : null)));
   const currentWidth = widths.size === 1 ? [...widths][0] : null;
 
   const colors: [string, string][] =
@@ -94,7 +126,12 @@ export function SelectionToolbar({ selected, objects }: { selected: BoardObject[
         ? Object.entries(SECTION_COLORS).map(([k, c]) => [k, c.border])
         : type === 'text'
           ? Object.entries(TEXT_COLORS)
-          : [];
+          : type === 'shape'
+            ? Object.entries(SHAPE_COLORS).map(([k, c]) => [k, c.fill])
+            : [];
+  // 図形の形。混ざっていれば、どのボタンも選ばれていない表示にする
+  const shapeKinds = new Set(main.map((o) => (o.type === 'shape' ? o.shape : null)));
+  const currentShapeKind = shapeKinds.size === 1 ? [...shapeKinds][0] : null;
 
   return (
     <div
@@ -131,10 +168,30 @@ export function SelectionToolbar({ selected, objects }: { selected: BoardObject[
           className={`swatch${currentColor === key ? ' active' : ''}`}
           style={{ background: color }}
           title={t('selection.color')}
-          onClick={() => setColors(ids, key as StickyColor | SectionColor | TextColor)}
+          onClick={() => setColors(ids, key as StickyColor | SectionColor | TextColor | ShapeColor)}
         />
       ))}
       {colors.length > 0 && <span className="divider" />}
+      {type === 'shape' && (
+        <>
+          {SHAPE_KINDS.map((kind) => {
+            const label = t(`shapeKind.${kind}`);
+            return (
+              <button
+                key={kind}
+                className={`icon-button shape-kind-button${currentShapeKind === kind ? ' active' : ''}`}
+                title={t('selection.shapeKind', { label })}
+                aria-label={label}
+                aria-pressed={currentShapeKind === kind}
+                onClick={() => setShapeKind(ids, kind)}
+              >
+                <ShapeOutline shape={kind} w={kind === 'ellipse' ? 15 : 18} h={kind === 'diamond' ? 15 : kind === 'ellipse' ? 15 : 13} fill="none" stroke="currentColor" strokeWidth={1.8} className="shape-icon-svg" />
+              </button>
+            );
+          })}
+          <span className="divider" />
+        </>
+      )}
       {type === 'sticky' && (
         <>
           {[
@@ -196,19 +253,50 @@ export function SelectionToolbar({ selected, objects }: { selected: BoardObject[
       )}
       {direction && (
         <>
-          {DIRECTIONS.map((d) => {
-            const Icon = DIRECTION_ICONS[direction.axis][d];
-            const label = t(`selection.direction.${direction.axis}.${d}`);
+          {direction.singles.map(({ head, swapOnly }) => {
+            const Icon = swapOnly ? ArrowRightLeft : HEAD_ICONS[head];
+            const label = t(swapOnly ? 'selection.head.swap' : `selection.head.${head}`);
+            const active = !swapOnly && direction.current === head;
             return (
               <button
-                key={d}
-                className={`icon-button direction-button${direction.current === d ? ' active' : ''}`}
+                key={swapOnly ? 'swap' : head}
+                className={`icon-button direction-button${active ? ' active' : ''}`}
                 title={t('selection.directionTitle', { label })}
                 aria-label={label}
-                aria-pressed={direction.current === d}
-                onClick={() => setConnectorDirection(ids, d)}
+                aria-pressed={active}
+                onClick={() => (swapOnly ? setConnectorHead(ids, 'swap') : setConnectorHead(ids, head))}
               >
                 <Icon size={16} />
+              </button>
+            );
+          })}
+          <button
+            className={`icon-button direction-button${direction.current === 'both' ? ' active' : ''}`}
+            title={t('selection.directionTitle', { label: t('selection.head.both') })}
+            aria-label={t('selection.head.both')}
+            aria-pressed={direction.current === 'both'}
+            onClick={() => setConnectorHead(ids, 'both')}
+          >
+            <direction.bothIcon size={16} />
+          </button>
+          <span className="divider" />
+        </>
+      )}
+      {type === 'connector' && (
+        <>
+          {CONNECTOR_LINE_STYLES.map((style) => {
+            const Icon = LINE_STYLE_ICONS[style];
+            const label = t(`selection.lineStyle.${style}`);
+            return (
+              <button
+                key={style}
+                className={`icon-button line-style-button${currentLineStyle === style ? ' active' : ''}`}
+                title={t('selection.lineStyleTitle', { label })}
+                aria-label={label}
+                aria-pressed={currentLineStyle === style}
+                onClick={() => setConnectorLineStyle(ids, style)}
+              >
+                <Icon />
               </button>
             );
           })}

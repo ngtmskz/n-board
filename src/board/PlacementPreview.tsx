@@ -1,10 +1,12 @@
 import { create } from 'zustand';
 import { currentUser, displayName } from '../auth';
 import { Avatar } from '../components/Avatar';
-import { STAMP_SIZE, stampImageUrl, STICKY_COLORS, STICKY_SIZE, TEXT_DEFAULT, TEXT_LINE_HEIGHT } from '../constants';
+import { SHAPE_COLORS, SHAPE_DEFAULT_SIZE, STAMP_SIZE, stampImageUrl, STICKY_COLORS, STICKY_SIZE, TEXT_DEFAULT, TEXT_LINE_HEIGHT } from '../constants';
 import { useT } from '../i18n';
-import { useNextSticky, type ConnectedLook } from './actions';
+import { useNextShape, useNextSticky, type ConnectedLook } from './actions';
+import { ShapeOutline } from './ShapeOutline';
 import type { Rect } from './geometry';
+import type { ConnectorSide } from '../types';
 import type { Guide } from './snap';
 import { useBoard } from './store';
 
@@ -29,6 +31,9 @@ interface PreviewState {
     x: number;
     y: number;
     targetId: string | null;
+    /** 始まり・先の吸着の点に乗せているときの辺（なければ自動） */
+    fromSide: ConnectorSide | null;
+    toSide: ConnectorSide | null;
     /** つながる先がないとき、離すとできるもの（半透明で出す）。画像から伸ばすときやクリックで伸ばすときは null。 */
     ghost: (Rect & { look: ConnectedLook }) | null;
   } | null;
@@ -36,9 +41,13 @@ interface PreviewState {
   pendingConnect: boolean;
   /** 「矢印」のツールで、押すと矢印を伸ばせるもの（枠を出す） */
   hover: string | null;
+  /** 「矢印」のツールで、カーソルが乗っている吸着の点の辺 */
+  hoverSide: ConnectorSide | null;
+  /** 選んだ矢印の端をドラッグして、つなぎ直している途中。x, y はカーソルの位置、targetId・side は離したらつながる先。 */
+  reattach: { id: string; end: 'from' | 'to'; x: number; y: number; targetId: string | null; side: ConnectorSide | null } | null;
 }
 
-export const usePreview = create<PreviewState>(() => ({ point: null, draft: null, target: null, guide: null, marquee: null, connect: null, hover: null, pendingConnect: false }));
+export const usePreview = create<PreviewState>(() => ({ point: null, draft: null, target: null, guide: null, marquee: null, connect: null, hover: null, hoverSide: null, reattach: null, pendingConnect: false }));
 
 export function PlacementPreview() {
   const t = useT();
@@ -46,6 +55,7 @@ export function PlacementPreview() {
   const point = usePreview((s) => s.point);
   const draft = usePreview((s) => s.draft);
   const nextSticky = useNextSticky();
+  const nextShape = useNextShape();
 
   if (tool.kind === 'section') {
     if (!draft) return null;
@@ -65,6 +75,16 @@ export function PlacementPreview() {
           background: STICKY_COLORS[nextSticky.color],
         }}
       />
+    );
+  }
+
+  if (tool.kind === 'shape') {
+    const { w, h } = SHAPE_DEFAULT_SIZE[nextShape.shape];
+    const colors = SHAPE_COLORS[nextShape.color];
+    return (
+      <div className="ghost ghost-shape" style={{ left: point.x - w / 2, top: point.y - h / 2, width: w, height: h }}>
+        <ShapeOutline shape={nextShape.shape} w={w} h={h} fill={colors.fill} stroke={colors.stroke} />
+      </div>
     );
   }
 

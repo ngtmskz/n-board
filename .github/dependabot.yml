@@ -1,0 +1,22 @@
+version: 2
+# 依存の更新 PR を毎週自動で作る。
+# cooldown は pnpm-workspace.yaml の minimumReleaseAge（3 日）と揃える（公開直後の版を取り込まない）。
+# pnpm でも package-ecosystem は 'npm' のまま（pnpm-lock.yaml を更新してくれる）。
+updates:
+  - package-ecosystem: 'npm'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+    cooldown:
+      default-days: 3
+    groups:
+      minor-patch:
+        update-types: ['minor', 'patch']
+
+  # GitHub Actions（.github/workflows/ の Action の SHA を更新する）
+  - package-ecosystem: 'github-actions'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+    cooldown:
+      default-days: 3

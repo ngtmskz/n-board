@@ -41,12 +41,17 @@ export interface UserRef {
   photoURL: string | null;
 }
 
-/** 将来: 'shape' | 'path' | 'timer' */
-export type ObjectType = 'sticky' | 'section' | 'stamp' | 'text' | 'image' | 'connector';
+/** 将来: 'path' | 'timer' */
+export type ObjectType = 'sticky' | 'section' | 'stamp' | 'text' | 'image' | 'connector' | 'shape';
 
 export type StickyColor = 'yellow' | 'orange' | 'pink' | 'purple' | 'blue' | 'green' | 'gray';
 export type SectionColor = 'gray' | 'blue' | 'green' | 'yellow' | 'pink' | 'purple';
 export type TextColor = 'black' | 'gray' | 'red' | 'orange' | 'green' | 'blue' | 'purple';
+/** 図形の色（塗り）。white は白地に灰色の線。 */
+export type ShapeColor = 'white' | 'yellow' | 'orange' | 'pink' | 'purple' | 'blue' | 'green' | 'gray';
+/** 図形の形。フロー図でよく使う、四角（処理）・角丸（開始・終了）・ひし形（判断）・丸 */
+export const SHAPE_KINDS = ['rect', 'rounded', 'diamond', 'ellipse'] as const;
+export type ShapeKind = (typeof SHAPE_KINDS)[number];
 /** テキストの文字の大きさ（px）。小・中・大・特大。 */
 export type TextSize = 16 | 24 | 36 | 56;
 export type StampKind =
@@ -95,6 +100,8 @@ export interface SectionObject extends BaseObject {
   h: number;
   title: string;
   color: SectionColor;
+  /** 親のセクションのID（入れ子）。null ならボードに直接。この項目がない古いセクションは読み込むときに null にする。 */
+  parentId: string | null;
 }
 
 export interface StampObject extends BaseObject {
@@ -151,12 +158,38 @@ export interface ConnectorObject extends BaseObject {
   label: string;
   /** 両向きの矢印か（from 側にも矢じりを付ける）。この項目がない古い矢印は片向き。 */
   bothEnds?: boolean;
+  /** 線の形。'elbow' は縦横の線を角丸でつなぐ曲がる線。この項目がない古い矢印は直線。 */
+  lineStyle?: ConnectorLineStyle;
+  /** from 側・to 側をつなぐ辺。この項目がない（または null の）ときは、位置関係で自動で決める（直線なら中心へ向かう）。 */
+  fromSide?: ConnectorSide | null;
+  toSide?: ConnectorSide | null;
 }
 
-export type BoardObject = StickyObject | SectionObject | StampObject | TextObject | ImageObject | ConnectorObject;
+/**
+ * 図形（四角・角丸・ひし形・丸）。フロー図の手順や判断に使う。中に文字を書ける（真ん中にそろえる）。
+ * 付箋と違って書いた人の名前は出さず、大きさは自由に変えられる。付箋・テキストと同じ層に表示する。
+ */
+export interface ShapeObject extends BaseObject {
+  type: 'shape';
+  w: number;
+  h: number;
+  shape: ShapeKind;
+  text: string;
+  color: ShapeColor;
+  /** 所属しているセクションのID */
+  parentId: string | null;
+}
+
+export const CONNECTOR_LINE_STYLES = ['straight', 'elbow'] as const;
+export type ConnectorLineStyle = (typeof CONNECTOR_LINE_STYLES)[number];
+
+export const CONNECTOR_SIDES = ['top', 'right', 'bottom', 'left'] as const;
+export type ConnectorSide = (typeof CONNECTOR_SIDES)[number];
+
+export type BoardObject = StickyObject | SectionObject | StampObject | TextObject | ImageObject | ConnectorObject | ShapeObject;
 
 /** 矢印でつなげるもの（位置と大きさを持つもの） */
-export type BoxObject = StickyObject | SectionObject | TextObject | ImageObject;
+export type BoxObject = StickyObject | SectionObject | TextObject | ImageObject | ShapeObject;
 
 /** Firestore に保存する形（id はドキュメントIDなので含めない） */
 export type ObjectData<T extends BoardObject = BoardObject> = Omit<T, 'id'>;
@@ -170,7 +203,7 @@ export interface ObjectPatch {
   h?: number;
   text?: string;
   title?: string;
-  color?: StickyColor | SectionColor | TextColor;
+  color?: StickyColor | SectionColor | TextColor | ShapeColor;
   fontSize?: TextSize;
   autoWidth?: boolean;
   parentId?: string | null;
@@ -179,6 +212,11 @@ export interface ObjectPatch {
   toId?: string;
   label?: string;
   bothEnds?: boolean;
+  lineStyle?: ConnectorLineStyle;
+  shape?: ShapeKind;
+  /** null は「自動に戻す」 */
+  fromSide?: ConnectorSide | null;
+  toSide?: ConnectorSide | null;
   deleted?: boolean;
 }
 

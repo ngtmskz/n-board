@@ -791,6 +791,10 @@ p.about-note {
   pointer-events: none;
 }
 
+.ghost-shape {
+  opacity: 0.55;
+}
+
 .ghost-sticky {
   opacity: 0.55;
   border-radius: 3px;
@@ -2763,6 +2767,7 @@ button.timer-pill[aria-expanded='true'] {
 
 /* 細い線でも押しやすいよう、見えない太い線で受け取る */
 .connector-hit {
+  fill: none;
   stroke: transparent;
   stroke-width: 16;
   pointer-events: stroke;
@@ -2810,6 +2815,23 @@ button.timer-pill[aria-expanded='true'] {
   cursor: pointer;
 }
 
+/* 同じ2つをつなぐ矢印が何本かあるときは、テキストを線の外側に置く */
+.connector-label-box.outside-top {
+  transform: translate(-50%, calc(-100% - 6px));
+}
+
+.connector-label-box.outside-bottom {
+  transform: translate(-50%, 6px);
+}
+
+.connector-label-box.outside-left {
+  transform: translate(calc(-100% - 8px), -50%);
+}
+
+.connector-label-box.outside-right {
+  transform: translate(8px, -50%);
+}
+
 .connector-label {
   display: block;
   padding: 2px 8px;
@@ -2844,12 +2866,16 @@ button.timer-pill[aria-expanded='true'] {
   position: absolute;
 }
 
-/* 矢印の向き（→ ← ↔）。今の向きを選ばれた表示にする */
-.direction-button:hover {
+/* 矢印の向き（→ ← ↔）と線の形（直線・曲がる線）。今の状態を選ばれた表示にする */
+.direction-button:hover,
+.line-style-button:hover,
+.shape-kind-button:hover {
   background: #f0f2f8;
 }
 
-.direction-button.active {
+.direction-button.active,
+.line-style-button.active,
+.shape-kind-button.active {
   background: #e3eaff;
   color: var(--accent);
 }
@@ -2883,4 +2909,79 @@ p.about-powered {
   margin: 16px 0 0;
   padding-top: 12px;
   border-top: 1px solid var(--border);
+}
+
+/* 曲がる線の吸着の点（辺の真ん中）。乗せている辺の点は塗りつぶす */
+.connect-side-dot {
+  fill: #fff;
+  stroke: var(--accent);
+}
+
+.connect-side-dot.active {
+  fill: var(--accent);
+}
+
+/* 選んだ矢印の両端の取っ手（ドラッグでつなぎ直す） */
+.connector-end-handle {
+  fill: #fff;
+  stroke: var(--accent);
+  pointer-events: all;
+  cursor: grab;
+}
+
+/* 図形（四角・角丸・ひし形・丸）。形は SVG で描き、文字は真ん中にそろえる */
+.shape-object {
+  position: absolute;
+  cursor: grab;
+}
+
+.shape-outline {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.1));
+}
+
+.shape-object.selected {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.shape-text-area {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.shape-text {
+  width: 100%;
+  max-height: 100%;
+  overflow: hidden;
+  color: #1d1d22;
+  line-height: 1.35;
+  text-align: center;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.shape-editor {
+  margin: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-family: inherit;
+}
+
+.shape-editor::placeholder {
+  color: rgba(0, 0, 0, 0.3);
+}
+
+.shape-icon-svg {
+  display: block;
+  overflow: visible;
 }

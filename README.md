@@ -15,14 +15,19 @@
 <img src="docs/images/features/sticky-en.png" align="left" width="380" alt="Sticky notes in 7 colors inside a section titled Ideas, under a heading">
 
 **🗒 Sticky notes and sections**<br>
-Sticky notes in 7 colors. Group them into sections, and add plain text for titles and headings. Shapes are coming soon.
+Sticky notes in 7 colors. Group them into sections — sections can also be nested — and add plain text for titles and headings.
 
 <br clear="all"><br>
 
 <img src="docs/images/features/arrow-en.gif" align="left" width="400" alt="Dragging the plus handle of a sticky note to another note to draw an arrow, then into empty space to create a new connected note">
 
 **➡️ Arrows**<br>
-Drag the ＋ on a sticky note to connect it to another one. Let go in empty space and a new, connected note appears. Arrows follow when you move things.
+Drag the ＋ on a sticky note to connect it to another one. Let go in empty space and a new, connected note appears. Arrows follow when you move things. Switch between straight and elbow lines, and pick which side each end connects to.
+
+<br clear="all"><br>
+
+**🔷 Shapes**<br>
+Rectangles, rounded rectangles, diamonds and circles for flowcharts, in 8 colors. Type text inside, resize freely, and connect them with arrows. Press R or O to place one.
 
 <br clear="all"><br>
 
@@ -79,7 +84,7 @@ See [docs/design.md](docs/design.md) for design notes (Japanese) and [public/gui
 
 ## Requirements
 
-- Node.js 20 or later
+- Node.js and pnpm (the Node version is pinned in [.tool-versions](.tool-versions) and the pnpm version in `packageManager` in `package.json`; with Corepack, `corepack enable` picks up the right pnpm)
 - JDK 21 (for the Firestore emulator)
   - macOS: `brew install openjdk@21` (no PATH setup needed; `scripts/firebase.mjs` uses it only inside this project)
   - If you installed it elsewhere, set `JAVA_HOME`
@@ -91,14 +96,14 @@ firebase-tools is included as a devDependency, so you don't need to install it s
 Everything runs on the Firebase Local Emulator Suite, so you don't need a Firebase project to try it.
 
 ```bash
-npm install
-npm run dev
+pnpm install
+pnpm dev
 ```
 
 - App: http://localhost:5173
 - Emulator UI: http://127.0.0.1:4000 (browse Firestore data and signed-in users)
 
-`npm run dev` starts the Auth, Firestore and Storage emulators together with the Vite dev server. It uses the `demo-nboard` project, which exists only in the emulator, so nothing connects to a real Firebase project. Emulator data is saved to `.emulator-data/` on exit and loaded on the next start.
+`pnpm dev` starts the Auth, Firestore and Storage emulators together with the Vite dev server. It uses the `demo-nboard` project, which exists only in the emulator, so nothing connects to a real Firebase project. Emulator data is saved to `.emulator-data/` on exit and loaded on the next start.
 
 ### Signing in (emulator)
 
@@ -113,10 +118,25 @@ await __nboardSignIn('bob@example.com', 'Bob')
 ## Security rules tests
 
 ```bash
-npm run test:rules
+pnpm test:rules
 ```
 
-Runs [tests/rules.test.ts](tests/rules.test.ts) against the Firestore emulator. If `npm run dev` is running, it uses that emulator; otherwise it starts one temporarily. Tests use a separate project ID, so your development data is not affected. They cover the domain restriction, blocking board listing, letting only the creator delete a board, field validation and more.
+Runs [tests/rules.test.ts](tests/rules.test.ts) against the Firestore emulator. If `pnpm dev` is running, it uses that emulator; otherwise it starts one temporarily. Tests use a separate project ID, so your development data is not affected. They cover the domain restriction, blocking board listing, letting only the creator delete a board, field validation and more.
+
+## Dependency safety
+
+[pnpm-workspace.yaml](pnpm-workspace.yaml) adds two guards against supply-chain attacks:
+
+- **Versions published less than 3 days ago aren't installed** (`minimumReleaseAge`). Most malicious versions of hijacked packages are found and pulled within a few days. If you see a `minimumReleaseAge` error right after adding or updating a dependency, wait a little and try again
+- **Install scripts of dependencies don't run** (`allowBuilds`). If a new dependency shows "Ignored build scripts", allow only what's really needed with `pnpm approve-builds`
+
+Dependabot opens update PRs every week ([.github/dependabot.yml](.github/dependabot.yml)), also waiting 3 days after a release.
+
+### CI (GitHub Actions)
+
+For every pull request, [.github/workflows/ci.yml](.github/workflows/ci.yml) installs dependencies (`--frozen-lockfile`), builds (including the type check) and runs the tests above on the Firestore emulator. Actions are pinned to commit SHAs, and a separate job checks that none are pinned by tag.
+
+The workflow runs on GitHub Actions only, needs no secrets (it uses dummy values and the emulator) and never deploys. In a fork, Actions and Dependabot are off at first — turn them on in your fork's Actions and Settings tabs if you want them. If your organization only allows selected actions, allow the ones listed in `ci.yml`.
 
 ## Allowed sign-in domains
 
@@ -126,7 +146,7 @@ Set `VITE_ALLOWED_DOMAINS` in `.env.development` (local) and `.env.production` (
 VITE_ALLOWED_DOMAINS=your-company.com
 ```
 
-Security rules can't read environment variables, so this value is embedded into [firestore.rules.template](firestore.rules.template) and [storage.rules.template](storage.rules.template) to generate `firestore.rules` / `storage.rules` (`npm run rules:build`). They are generated automatically before the emulator starts and before deploying, so don't edit the generated files directly.
+Security rules can't read environment variables, so this value is embedded into [firestore.rules.template](firestore.rules.template) and [storage.rules.template](storage.rules.template) to generate `firestore.rules` / `storage.rules` (`pnpm rules:build`). They are generated automatically before the emulator starts and before deploying, so don't edit the generated files directly.
 
 ## App name, tagline and icon
 
@@ -158,23 +178,23 @@ No code changes are needed — only configuration.
 5. Deploy
 
    ```bash
-   npx firebase login
-   npm run deploy
+   pnpm exec firebase login
+   pnpm run deploy
    ```
 
-   `npm run deploy` generates the production rules, builds the app, and deploys Hosting plus the Firestore and Storage rules and indexes. Afterwards, run `npm run rules:build` to switch the local rules back to development.
+   `pnpm run deploy` generates the production rules, builds the app, and deploys Hosting plus the Firestore and Storage rules and indexes. Afterwards, run `pnpm rules:build` to switch the local rules back to development.
 
 ## Commands
 
 | Command | Description |
 |---|---|
-| `npm run dev` | Start the emulators and the dev server |
-| `npm run emulators` | Start only the emulators |
-| `npm run test:rules` | Security rules tests |
-| `npx vitest run` | Unit tests |
-| `npm run typecheck` | Type check |
-| `npm run build` | Production build (uses `.env.production`) |
-| `npm run deploy` | Deploy to production |
+| `pnpm dev` | Start the emulators and the dev server |
+| `pnpm emulators` | Start only the emulators |
+| `pnpm test:rules` | Security rules tests |
+| `pnpm exec vitest run` | Unit tests |
+| `pnpm typecheck` | Type check |
+| `pnpm build` | Production build (uses `.env.production`) |
+| `pnpm run deploy` | Deploy to production (keep `run`: `pnpm deploy` is a different, built-in pnpm command) |
 
 ## Tuning
 
@@ -198,9 +218,7 @@ Values are collected in [src/constants.ts](src/constants.ts).
 
 ## Roadmap
 
-- **Shapes** — Rectangles, circles, diamonds and more, for drawing flowcharts and diagrams alongside sticky notes
-
-…and more
+Ideas and requests are welcome in [Issues](https://github.com/ngtmskz/n-board/issues).
 
 ## About this project
 

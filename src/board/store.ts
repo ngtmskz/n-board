@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { BoardObject, ObjectPatch, StampKind } from '../types';
+import type { BoardObject, ConnectorLineStyle, ObjectPatch, StampKind } from '../types';
 
 /** select・hand（画面移動）以外は「キャンバスをクリックした場所に置く」ツール */
 export type Tool =
@@ -9,6 +9,7 @@ export type Tool =
   | { kind: 'comment' }
   | { kind: 'sticky' }
   | { kind: 'text' }
+  | { kind: 'shape' }
   | { kind: 'section' }
   /** 付箋などを押して、つなぎたい先までドラッグすると矢印を引く */
   | { kind: 'connector' }
@@ -39,6 +40,8 @@ interface BoardState {
   boardOwnerUid: string | null;
   tool: Tool;
   viewport: Viewport;
+  /** 新しく引く矢印の線の形（最後に操作パネルで選んだもの。ブラウザに覚えておく） */
+  connectorLineStyle: ConnectorLineStyle;
 }
 
 export const useBoard = create<BoardState>(() => ({
@@ -52,7 +55,29 @@ export const useBoard = create<BoardState>(() => ({
   boardOwnerUid: null,
   tool: { kind: 'select' },
   viewport: { offsetX: 0, offsetY: 0, zoom: 1 },
+  connectorLineStyle: loadConnectorLineStyle(),
 }));
+
+const LINE_STYLE_KEY = 'nboard:connectorLineStyle';
+
+/** 最後に選んだ矢印の線の形。初めてのとき・読めない環境では直線。 */
+function loadConnectorLineStyle(): ConnectorLineStyle {
+  try {
+    return localStorage.getItem(LINE_STYLE_KEY) === 'elbow' ? 'elbow' : 'straight';
+  } catch {
+    return 'straight';
+  }
+}
+
+/** 新しく引く矢印の線の形を変え、ブラウザに覚えておく（ページを開き直しても同じ形で引けるように） */
+export function setNextConnectorLineStyle(style: ConnectorLineStyle) {
+  useBoard.setState({ connectorLineStyle: style });
+  try {
+    localStorage.setItem(LINE_STYLE_KEY, style);
+  } catch {
+    // 覚えられなくても、開いている間は使える
+  }
+}
 
 export function resetBoardState() {
   useBoard.setState({

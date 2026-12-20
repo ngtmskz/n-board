@@ -12,6 +12,12 @@ import { db } from '../firebase';
 import type { BoardObject, ObjectPatch } from '../types';
 import { objectRef, objectsCol } from './refs';
 
+/** 後から足した項目がない古いデータを、今の形にそろえる */
+function normalize(o: BoardObject): BoardObject {
+  if (o.type === 'section' && o.parentId === undefined) return { ...o, parentId: null };
+  return o;
+}
+
 /** 削除されていないオブジェクトをすべて購読する */
 export function subscribeObjects(
   boardId: string,
@@ -21,10 +27,7 @@ export function subscribeObjects(
   const q = query(objectsCol(boardId), where('deleted', '==', false));
   return onSnapshot(
     q,
-    (snap) =>
-      onChange(
-        snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }) as BoardObject),
-      ),
+    (snap) => onChange(snap.docs.map((d) => normalize({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) } as BoardObject))),
     onError,
   );
 }

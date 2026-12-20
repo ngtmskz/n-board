@@ -34,6 +34,7 @@ const section: SectionObject = {
   z: 1,
   title: '',
   color: 'gray',
+  parentId: null,
   createdBy: { uid: 'u', name: 'u', photoURL: null },
   createdAt: null,
   updatedBy: 'u',
