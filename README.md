@@ -8,7 +8,7 @@
   <p><b>English</b> | <a href="README.ja.md">日本語</a></p>
 </div>
 
-![The N-Board canvas: sticky notes grouped into three sections ("What went well", "What could be better", "Action items"), with arrows from problems to action items](docs/images/screenshot-en.png)
+![The N-Board canvas: sticky notes grouped into three sections ("What went well", "What could be better", "Action items"), with arrows from problems to action items, and a small flowchart of shapes next to the action items](docs/images/screenshot-en.png)
 
 ## Features
 
@@ -25,6 +25,8 @@ Sticky notes in 7 colors. Group them into sections — sections can also be nest
 Drag the ＋ on a sticky note to connect it to another one. Let go in empty space and a new, connected note appears. Arrows follow when you move things. Switch between straight and elbow lines, and pick which side each end connects to.
 
 <br clear="all"><br>
+
+<img src="docs/images/features/shape-en.png" align="left" width="380" alt="An expense approval flowchart: a rounded Start shape, a Submit a request rectangle, an Approved? diamond and a Paid circle, connected by arrows labeled Yes and No; the No arrow bends back to the request">
 
 **🔷 Shapes**<br>
 Rectangles, rounded rectangles, diamonds and circles for flowcharts, in 8 colors. Type text inside, resize freely, and connect them with arrows. Press R or O to place one.
