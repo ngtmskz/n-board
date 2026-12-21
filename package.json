@@ -22,25 +22,25 @@
     "deploy": "pnpm build && node scripts/firebase.mjs deploy --only hosting,firestore,storage --project production"
   },
   "dependencies": {
-    "@fontsource-variable/inter": "^5.3.0",
-    "@fontsource-variable/noto-sans-jp": "^5.3.1",
-    "firebase": "^13.2.0",
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource-variable/noto-sans-jp": "^5.3.2",
+    "firebase": "^13.5.1",
     "html-to-image": "^1.11.13",
     "lottie-web": "^5.13.0",
-    "lucide-react": "^1.70.0",
+    "lucide-react": "^1.94.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-router-dom": "^7.18.5",
+    "react-router-dom": "^7.18.8",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^6.0.0",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.2.1",
+    "@vitejs/plugin-react": "^6.3.1",
     "firebase-tools": "^15.35.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.6",
-    "vitest": "^5.1.0"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   }
 }
